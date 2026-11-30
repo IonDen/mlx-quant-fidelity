@@ -6,6 +6,7 @@ name: Newest deps
 on:
   schedule:
     - cron: "23 5 * * 1"  # Mondays 05:23 UTC
+    - cron: "47 2 * * 4"  # Thursdays 02:47 UTC, a second chance off-peak
   workflow_dispatch:
 
 permissions:

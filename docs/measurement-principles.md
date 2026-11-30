@@ -8,6 +8,8 @@ You have a drift number and you want to know exactly what was run to produce it.
 
 For each fixed-length corpus chunk the probe calls the model twice on identical input tokens — once with a full-precision cache, once with a quantized one — and compares the output distributions directly.
 
+![Diagram of the paired teacher-forced scoring loop: a fixed corpus chunk feeds a reference run with a full-precision KV cache and a quantized run with a quantized KV cache; both produce vocabulary-wide fp32 logits that are reduced inside the loop to per-position scalars for KL divergence, top-token flip and target negative log-likelihood; the scalars are evaluated, the per-chunk caches are dropped and the cache pool cleared, and the loop advances, so no vocabulary-wide tensor outlives its chunk](https://raw.githubusercontent.com/IonDen/mlx-quant-fidelity/main/docs/papers/diagrams/paired-scoring-chunk-loop.svg)
+
 `_score_chunk` in `probes/kv.py`:
 
 ```python
@@ -23,7 +25,9 @@ Generation would break this. The moment quantization changes a sampled token, th
 
 Logits are large. A single position over a 128k-token vocabulary is half a megabyte in fp32, and holding full next-token distributions for the whole corpus would require roughly 125 GB — four times the machine. The chunk loop collapses logits to per-position scalars (`kl_divergence`, `top_token_flips`, `token_nll`) and calls `mx.eval` before moving on, letting the vocab-wide tensors go out of scope, so memory stays flat across the corpus.
 
-Two modes are available. Stress mode (`quantize_start=0`, the default): quantization begins at token 0 and both caches start empty, so the probe measures pure quantizer cost from the first position. Deployment mode (`quantize_start > 0`): the first N positions are computed with a full-precision cache, then the entire stored cache converts at position N. The section at the end of this document covers what each mode measures and where the numbers stop being comparable.
+Two modes are available. Stress mode (`quantize_start=0`, the default): quantization begins at token 0 and both caches start empty, so the probe measures pure quantizer cost from the first position. Deployment mode (`quantize_start > 0`): the first N positions are computed with a full-precision cache, then the entire stored cache converts at position N. [Stress vs deployment](#stress-vs-deployment--what-each-number-measures) covers what each mode measures and where the numbers stop being comparable. Every report records which mode produced it.
+
+![Diagram comparing the two measurement modes. In stress mode with quantize-start 0, the default, every position runs against a quantized cache from the very first token, and every position is scored. In deployment mode with quantize-start 5000, positions 0 through 4999 are computed against a full-precision cache; at position 5000 the entire stored cache converts to quantized and no full-precision prefix is kept; positions 5000 and beyond run against the quantized cache, and only the post-boundary positions are scored](https://raw.githubusercontent.com/IonDen/mlx-quant-fidelity/main/docs/assets/diagrams/stress-vs-deployment.svg)
 
 ## Full-vocab KL divergence and the tail
 
@@ -244,6 +248,16 @@ Those measurements come from a model with a vocabulary of about 128,000 tokens, 
 On the models sampled so far, at windows up to 4096 tokens on WikiText-2, the depth curve is close to flat: 4-bit and 8-bit KV cost about the same near position 60 as near position 4000. That is not evidence that KV quantization is depth-insensitive in general. It's what these specific checkpoints show, on this corpus, at these window lengths — and short-prose windows this size are still well short of the context lengths where other work has found the effect. Depth sensitivity has been reported at longer context elsewhere: one study finds KV-quantization drift widening past roughly 4k tokens of context (arXiv:2607.05399), and another traces error accumulation over long reasoning-style generations (arXiv:2606.03458).
 
 Neither external result is directly comparable to the table above. Both study generation over spans longer than this probe's 4096-token ceiling, and this probe's depth table comes from teacher-forced windows: it measures attention over a longer *quantized cache*, not the compounding error of a model sampling its own tokens over many steps. A flat curve at 4096 says the quantizer's cost doesn't grow with attention span in that range on these checkpoints — it says nothing about what happens once a model is generating against its own quantized history for tens of thousands of tokens.
+
+## Reading the KV-cache and weight cost tables
+
+The [README](../README.md) shows a chart and two tables of what KV-cache and weight quantization cost. This section says how to read them.
+
+Bar length is mean KL divergence alone. Bar color is the overall verdict, which also weighs the p99 tail and the top-token flip rate, so a short bar can still be amber, and the 4-bit Llama-3.2-3B bar is red inside the amber band. [docs/threshold-policy.md](threshold-policy.md) lists the ceilings.
+
+The weight rows come from WikiText-2 test, 100 chunks of 512 tokens, stress mode, on an M1 Max with 32 GB; the committed reports are under [`_artifacts/samples/weights`](https://github.com/IonDen/mlx-quant-fidelity/blob/main/_artifacts/samples/weights).
+
+8-bit weights are near-lossless: about 2% of top tokens flip and perplexity barely moves. Across the three 4-bit rows, 4-bit flips 15 to 21% of top tokens and perplexity climbs by 0.9 to 3.5 perplexity units, worst on Llama-3.2-1B. The Qwen2.5-7B row compares 4-bit against 8-bit rather than bf16, so its drift is relative to an already-quantized reference, not full precision. The verdict tiers are provisional, anchored to these q8 and q4 reference points on short prose rather than to downstream task accuracy.
 
 ## Memory guards
 
