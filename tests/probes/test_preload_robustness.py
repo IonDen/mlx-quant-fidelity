@@ -267,10 +267,11 @@ def _step_using(steps: list[dict], action: str) -> dict:
 
 
 def test_newest_deps_job_runs_weekly_and_on_demand():
-    # bug caught: a job with no schedule never runs, so drift is still caught only at the lock
+    # bugs caught: a job with no schedule never runs, so drift is still caught only at the lock;
+    # losing the Thursday slot leaves the watch blind for a week after one missed Monday run
     _doc, triggers, _steps = _newest_deps()
     assert set(triggers) == {"schedule", "workflow_dispatch"}
-    assert len(triggers["schedule"]) == 1
+    assert {entry["cron"] for entry in triggers["schedule"]} == {"23 5 * * 1", "47 2 * * 4"}
 
 
 def test_newest_deps_job_upgrades_both_packages_and_tests_offline():
