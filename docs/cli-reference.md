@@ -1,6 +1,6 @@
 # Command-line options
 
-This page lists the options the `kv`, `weights` and `compare` commands share, and how the tokenizer-code check works. The [README](../README.md) shows the commands in use.
+This page lists the options the `kv`, `weights` and `compare` commands share, the exit codes, and the checks that run before a model loads. The [README](../README.md) shows the commands in use.
 
 ## Common options
 
@@ -12,9 +12,26 @@ This page lists the options the `kv`, `weights` and `compare` commands share, an
 - `--quantize-start N` — `0` for stress mode, the default; any N above 0 for deployment mode.
 - `--format json|md|badge` — `md` by default. `json` is the machine-readable form the reports under [`_artifacts/samples/`](../_artifacts/samples) are written in, and `badge` works on `weights` as well as `kv`. The two `compare` subcommands take `json` and `md` only.
 - `repo@revision` on `weights` and `compare weights` pins a Hugging Face revision inline; an inline pin wins over `--quant-revision` / `--reference-revision`. `kv` and `compare kv` keep `--model-revision`.
-- `--allow-custom-code` — let a repo whose `config.json` names a `model_file` run that file. mlx-lm executes it on load, so the tool refuses such a repo unless you pass this flag. Only use it for repos you trust.
+- `--allow-custom-code` — let a repo whose `config.json` names a `model_file` run that file. Only use it for repos you trust; the refusal it lifts is described under [Checks before a model loads](#checks-before-a-model-loads).
 - `--worker-timeout SECONDS` — `compare weights` only: the wall-clock limit for each target's worker, default 21600 (six hours; `0` turns it off). A worker that runs over it becomes a failed row; raise the limit for full-corpus runs on large models.
+
+## Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | the report was printed |
+| 1 | `compare` measured no row at all (the report is still printed), or an unexpected internal error |
+| 2 | a user error: a bad option, a missing or gated repo, no network, a refused configuration, or a refused measurement (a NaN metric, an exact-zero result) |
+| 3 | the memory watchdog stopped the run |
+
+Long runs print progress to stderr; standard output carries only the report.
+
+## Checks before a model loads
+
+Every command reads the model's `config.json` before loading any weights. mlx-lm runs the Python file a repo names under `model_file` when it loads the model, so a repo whose config names one is refused unless you pass `--allow-custom-code`. Use the flag only for repos you trust. The model is then loaded at exactly the commit whose `config.json` was checked. Invalid method parameters, a missing TurboQuant install and a TurboQuant method that does not fit the model's cache layout are also caught here, before a download starts.
+
+`compare` records a target it cannot read as a failed row and carries on with the rest. A shared reference it cannot read (`compare weights`), or an unreadable model (`compare kv`), is exit 2, since no row could be measured.
 
 ## Tokenizer code check
 
-`--allow-custom-code` also decides whether a tokenizer's own code may run. That refusal (exit code 2) comes before any weight download: the tool reads `config.json` and `tokenizer_config.json` first. This costs at most one extra small request, unless you pass the flag or point at a local directory. The check asks the installed transformers whether the tokenizer needs the repo's code, and it can answer on transformers 5.4.0 or later. On an older version the file is still downloaded, but the refusal comes at the model load, after the weights have downloaded and loaded and before any code from the repo has run. A tokenizer the check cannot classify is refused at load time too.
+`--allow-custom-code` also decides whether a tokenizer's own code may run. That refusal (exit code 2) comes before any weight download: the tool reads `config.json` and `tokenizer_config.json` first. This costs at most one extra small request, unless you pass the flag or point at a local directory. The check asks the installed transformers whether the tokenizer needs the repo's code, and it can answer on transformers 5.4.0 or later. On a version older than 5.4.0 the file is still downloaded, but the refusal comes at the model load, after the weights have downloaded and loaded and before any code from the repo has run. A tokenizer the check cannot classify is refused at load time too.
