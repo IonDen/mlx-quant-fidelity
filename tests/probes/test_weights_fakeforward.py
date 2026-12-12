@@ -1,9 +1,14 @@
 """Offline fake-forward tests for the weight-quant probe (no real model load)."""
 
+import json
 import math
 
 import mlx.core as mx
 import pytest
+
+# Bound here, at collection, so these tests can run the real one: a fixture replaces the
+# package's own name with a refusal for every test.
+from huggingface_hub import snapshot_download as real_snapshot_download
 
 from mlx_quant_fidelity.corpora.provenance import Corpus, CorpusProvenance
 from mlx_quant_fidelity.errors import (
@@ -946,6 +951,227 @@ def test_partial_snapshot_pair_is_preflighted_from_hub_metadata(tmp_path, monkey
     )
     with pytest.raises(InsufficientMemoryError):
         measure_weight_fidelity("org/quant", "org/ref", corpus=_corpus(2))
+
+
+# ---------------------------------------------------------------------------
+# A cached snapshot the Hub client itself calls incomplete
+# ---------------------------------------------------------------------------
+
+
+class _IncompleteSnapshotError(Exception):
+    """Stands in for huggingface_hub's IncompleteSnapshotError, which older releases lack."""
+
+    def __init__(self, snapshot_path):
+        super().__init__("the cached snapshot is incomplete")
+        self.snapshot_path = snapshot_path
+
+
+def _raise_from_snapshot_download(monkeypatch, exc):
+    import huggingface_hub
+
+    def fake(*_a, **_k):
+        raise exc
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake)
+
+
+SHARD_1, SHARD_2 = "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"
+
+
+@pytest.mark.parametrize(
+    ("present", "total_size", "expected"),
+    [
+        pytest.param([SHARD_1, SHARD_2], 3000, 3072, id="weights complete"),
+        pytest.param([SHARD_1], 3000, 3000, id="a shard missing"),
+        pytest.param([SHARD_1], None, None, id="a shard missing, no total_size"),
+        pytest.param([], None, None, id="no shard at all"),
+    ],
+)
+def test_a_snapshot_reported_incomplete_is_sized_like_any_other(
+    tmp_path, monkeypatch, present, total_size, expected
+):
+    """Bug: the client's "incomplete" refusal is read as "not cached" and the size is lost, or
+    the files present are summed without looking for missing shards (2048 B, not 3000 B)."""
+    snap = _sharded_snapshot(tmp_path, present=present, total_size=total_size)
+    _raise_from_snapshot_download(monkeypatch, _IncompleteSnapshotError(str(snap)))
+    assert _resolve_weight_bytes("org/big", None) == expected
+
+
+def test_a_snapshot_reported_incomplete_without_any_weight_file_has_no_size(tmp_path, monkeypatch):
+    """Bug: a snapshot holding only config.json is sized 0 B, so any pair passes the pre-flight."""
+    (tmp_path / "config.json").write_text("{}")
+    _raise_from_snapshot_download(monkeypatch, _IncompleteSnapshotError(str(tmp_path)))
+    assert _resolve_weight_bytes("org/big", None) is None
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(OSError("not cached"), id="no path on the error"),
+        pytest.param(_IncompleteSnapshotError(None), id="the path is None"),
+    ],
+)
+def test_an_error_that_carries_no_snapshot_path_has_no_size(tmp_path, monkeypatch, exc):
+    """Bug: an uncached repo raises out of the sizing helper, or falls through to whatever
+    folder the process runs in (here one with a 512 B model file)."""
+    (tmp_path / "model.safetensors").write_bytes(b"x" * 512)
+    monkeypatch.chdir(tmp_path)
+    _raise_from_snapshot_download(monkeypatch, exc)
+    assert _resolve_weight_bytes("org/big", None) is None
+
+
+def _part(number, total):
+    return f"model-{number:05d}-of-{total:05d}.safetensors"
+
+
+@pytest.mark.parametrize("reported_incomplete", [False, True], ids=["returned", "on-the-error"])
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        pytest.param([_part(1, 3)], None, id="one part of three"),
+        pytest.param([_part(1, 3), _part(3, 3)], None, id="two parts of three"),
+        pytest.param([_part(1, 3), _part(2, 3), _part(3, 3)], 3000, id="all three"),
+        pytest.param([_part(1, 2), _part(2, 3)], None, id="two totals, neither complete"),
+        pytest.param([_part(1, 2), _part(2, 2), _part(1, 3)], None, id="two totals, one complete"),
+        pytest.param(["model.safetensors"], 1000, id="one plain file"),
+        pytest.param(["model.safetensors", "model-extra.safetensors"], 2000, id="other names"),
+    ],
+)
+def test_without_an_index_the_shard_names_say_whether_weights_are_missing(
+    tmp_path, monkeypatch, names, expected, reported_incomplete
+):
+    """Bug: an interrupted download left some shards and no index, and those shards are summed
+    as if they were the model, so a pair too large for the device passes the memory check.
+    Every file is 1000 B."""
+    import huggingface_hub
+
+    for name in names:
+        (tmp_path / name).write_bytes(b"x" * 1000)
+    if reported_incomplete:
+        _raise_from_snapshot_download(monkeypatch, _IncompleteSnapshotError(str(tmp_path)))
+    else:
+        monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **k: str(tmp_path))
+    assert _resolve_weight_bytes("org/big", None) == expected
+
+
+@pytest.mark.parametrize(
+    ("index", "expected"),
+    [
+        pytest.param({"weight_map": {"a.weight": _part(1, 3)}}, 1000, id="valid: it decides"),
+        pytest.param({"weight_map": []}, None, id="malformed: the names decide"),
+    ],
+)
+def test_the_shard_names_count_only_without_a_usable_index(tmp_path, index, expected):
+    """Bug: the names overrule a valid index whose files are all on disk, or an unusable index
+    turns the name check off and a lone part of three is summed."""
+    (tmp_path / _part(1, 3)).write_bytes(b"x" * 1000)
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    assert _resolve_weight_bytes(str(tmp_path), None) == expected
+
+
+@pytest.mark.parametrize("online", [True, False])
+def test_an_interrupted_download_without_an_index_takes_the_hub_sizes(
+    tmp_path, monkeypatch, online
+):
+    """Bug: one cached 1000 B part of three stands in for the model, so the Hub's 3000 B is never
+    asked for, and offline the report does not say that the memory check was skipped."""
+    import huggingface_hub
+
+    from mlx_quant_fidelity.probes import weights as w
+    from mlx_quant_fidelity.probes.weights import _hub_weight_bytes
+
+    class FakeApi:
+        def model_info(self, *_a, **_k):
+            if not online:
+                raise OSError("offline")
+            shards = [type("S", (), {"rfilename": _part(n, 3), "size": 1000})() for n in (1, 2, 3)]
+            return type("I", (), {"siblings": shards})()
+
+    _patch_loads(monkeypatch, 0, 1, calls=[])
+    monkeypatch.setattr(w, "_resolve_weight_bytes", _resolve_weight_bytes)
+    monkeypatch.setattr(w, "_hub_weight_bytes", _hub_weight_bytes)
+    monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
+    (tmp_path / _part(1, 3)).write_bytes(b"x" * 1000)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **k: str(tmp_path))
+    report = measure_weight_fidelity("quant", "ref", corpus=_corpus(2))
+    skipped = [msg for msg in report.warnings if "pre-flight skipped" in msg]
+    assert report.quant_model_bytes == (3000 if online else None)
+    assert len(skipped) == (0 if online else 1)
+
+
+def _hub_cache(tmp_path, monkeypatch, repos):
+    """A real hub cache: each repo has config.json and 2048 B of weights, and no README.md.
+
+    Written as huggingface_hub lays it out, with the repo's own file listing (``trees/<commit>``),
+    which names the README that was never fetched. Releases without that listing ignore the file.
+    """
+    import huggingface_hub
+    from huggingface_hub import constants
+
+    cache = tmp_path / "hub"
+    commit = "a" * 40
+    files = {"config.json": b"{}", "model.safetensors": b"x" * 2048}
+    listing = {name: {"size": len(data), "blob_id": "b" * 40} for name, data in files.items()}
+    listing["README.md"] = {"size": 10, "blob_id": "c" * 40}
+    for repo in repos:
+        root = cache / f"models--{repo.replace('/', '--')}"
+        for folder in ("refs", "trees", f"snapshots/{commit}"):
+            (root / folder).mkdir(parents=True)
+        (root / "refs" / "main").write_text(commit)
+        (root / "trees" / f"{commit}.json").write_text(
+            json.dumps({"format_version": 1, "files": listing})
+        )
+        for name, data in files.items():
+            (root / "snapshots" / commit / name).write_bytes(data)
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", real_snapshot_download)
+
+
+def test_a_cached_repo_without_its_readme_is_sized_from_a_real_hub_cache(tmp_path, monkeypatch):
+    """Bug: mlx-lm never fetches README.md, so a newer huggingface_hub calls every snapshot it
+    downloaded incomplete and the model has no size offline. Real cache, real client."""
+    from huggingface_hub import errors as hub_errors
+
+    _hub_cache(tmp_path, monkeypatch, ["org/m"])
+    if hasattr(hub_errors, "IncompleteSnapshotError"):
+        # The cache above must be one this client refuses, or the test would show nothing.
+        with pytest.raises(hub_errors.IncompleteSnapshotError, match=r"README\.md"):
+            real_snapshot_download("org/m", local_files_only=True)
+    else:
+        assert real_snapshot_download("org/m", local_files_only=True)
+    assert _resolve_weight_bytes("org/m", None) == 2048
+    assert _resolve_weight_bytes("org/never-cached", None) is None
+
+
+@pytest.mark.parametrize("fits", [False, True])
+def test_an_offline_cached_pair_is_still_checked_against_the_device(tmp_path, monkeypatch, fits):
+    """Bug: offline, a cached pair has no size, so the memory check is skipped with a warning and
+    a pair too large for the device is loaded. The weights are 2 x 2048 B; the device has 3000 B
+    (too small) or 1 MiB (enough) beyond the 2 GiB headroom."""
+    import huggingface_hub
+
+    from mlx_quant_fidelity.probes import weights as w
+    from mlx_quant_fidelity.probes.weights import _hub_weight_bytes
+
+    class Offline:
+        def model_info(self, *_a, **_k):
+            raise OSError("offline")
+
+    calls: list[str] = []
+    _patch_loads(monkeypatch, 0, 1, calls=calls)
+    monkeypatch.setattr(w, "_resolve_weight_bytes", _resolve_weight_bytes)
+    monkeypatch.setattr(w, "_hub_weight_bytes", _hub_weight_bytes)
+    monkeypatch.setattr(huggingface_hub, "HfApi", Offline)
+    _hub_cache(tmp_path, monkeypatch, ["quant", "ref"])
+    room = 2 * 1024**3 + (1024**2 if fits else 3000)
+    monkeypatch.setattr(w.mx, "device_info", lambda: {"max_recommended_working_set_size": room})
+    if not fits:
+        with pytest.raises(InsufficientMemoryError):
+            measure_weight_fidelity("quant", "ref", corpus=_corpus(2))
+        assert calls == []  # refused before the caps and before any load
+        return
+    report = measure_weight_fidelity("quant", "ref", corpus=_corpus(2))
+    assert not [msg for msg in report.warnings if "pre-flight skipped" in msg]
 
 
 def test_measure_weight_walks_the_quant_model_leaves_once(monkeypatch):
