@@ -30,6 +30,26 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy
       - run: uv run pytest --cov=mlx_quant_fidelity --cov-report=term-missing --cov-fail-under=85
+  transformers-floor:
+    # The default suite on the oldest transformers the package allows. The re-resolved lock
+    # lives only in this job's checkout.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0  # hatch-vcs needs tags/history
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+        with:
+          version: "0.11.2"
+          python-version: "3.11"
+          enable-cache: false  # this job installs releases outside the committed lock; keep them out of the shared cache
+      - run: uv lock --upgrade-package "transformers==5.17.0"
+      - run: uv sync --locked --group dev
+      - run: uv run python -c "import importlib.metadata as m; v = m.version('transformers'); print('transformers', v); assert v == '5.17.0', v"
+      - run: uv run pytest
+        env:
+          HF_HUB_OFFLINE: "1"
   build:
     # Same action the release workflow uses, so a distribution that would fail at tag time
     # (e.g. a build-backend metadata version newer than the bundled twine) fails on the PR.

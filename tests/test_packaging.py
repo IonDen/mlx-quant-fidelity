@@ -1,7 +1,10 @@
 """Packaging and CI-configuration guards (pure file parsing — no build, no network)."""
 
 import itertools
+import os
 import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -162,6 +165,143 @@ def test_pyarrow_floor_excludes_cve_2023_47248() -> None:
     (pyarrow,) = [Requirement(d) for d in deps if Requirement(d).name == "pyarrow"]
     assert "14.0.0" not in pyarrow.specifier
     assert "14.0.1" in pyarrow.specifier
+
+
+# --- the transformers floor: pyproject, the runtime check and the CI job agree --------------
+
+
+def _floor(name: str) -> str:
+    """The one `>=` version pyproject.toml asks of the runtime dependency ``name``."""
+    from packaging.requirements import Requirement
+
+    deps = [Requirement(d) for d in _pyproject()["project"]["dependencies"]]  # type: ignore[index]
+    (dep,) = [d for d in deps if d.name == name]
+    (spec,) = list(dep.specifier)
+    assert spec.operator == ">=", str(dep)
+    return spec.version
+
+
+def _ci_jobs() -> dict[str, dict]:
+    import yaml
+
+    return yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())["jobs"]
+
+
+def _floor_job() -> dict:
+    """The ci.yml job that re-resolves transformers before it syncs."""
+    (job,) = [
+        job
+        for job in _ci_jobs().values()
+        if any("uv lock" in step.get("run", "") for step in job["steps"])
+    ]
+    return job
+
+
+def test_transformers_floor_is_the_one_the_runtime_check_refuses_below() -> None:
+    """Bug: the floor moves in pyproject.toml or in the runtime check but not in both, so a
+    fresh install is refused at once, or a downgraded one is let through."""
+    from mlx_quant_fidelity.probes._preload import MIN_TRANSFORMERS
+
+    assert _floor("transformers") == MIN_TRANSFORMERS
+
+
+def test_packaging_is_a_declared_dependency() -> None:
+    """Bug: the version check imports `packaging` without declaring it, so every command fails
+    on import once no other dependency brings it in."""
+    assert _floor("packaging") == "20.0"
+
+
+def test_ci_floor_job_tests_the_floor_pyproject_declares() -> None:
+    """Bug: the floor moves and the CI job stays on the old one (or the reverse), or the job
+    syncs before it re-resolves, so the suite never runs on the release the package allows."""
+    from packaging.version import Version
+
+    runs = [step["run"] for step in _floor_job()["steps"] if "run" in step]
+    floor = _floor("transformers")
+    assert runs[:2] == [
+        f'uv lock --upgrade-package "transformers=={floor}"',
+        "uv sync --locked --group dev",
+    ]
+    assert runs[-1] == "uv run pytest"
+    named = {Version(v) for run in runs for v in re.findall(r"\d+\.\d+(?:\.\d+)+", run)}
+    assert named == {Version(floor)}
+
+
+def test_ci_floor_job_runs_offline_on_the_lowest_python() -> None:
+    """Bug: the suite reaches the Hub, or the floor is tested on a Python other than the lowest
+    supported one."""
+    steps = _floor_job()["steps"]
+    assert steps[-1]["env"] == {"HF_HUB_OFFLINE": "1"}
+    (setup,) = [s for s in steps if "setup-uv@" in s.get("uses", "")]
+    assert setup["with"]["python-version"] == SUPPORTED_PYTHONS[0]
+
+
+def test_ci_floor_job_is_set_up_like_the_test_job() -> None:
+    """Bug: the floor job drifts to another runner, action pin or uv version, keeps the token in
+    its checkout, or asks for more than the workflow's read-only token."""
+    own = {"python-version", "enable-cache"}  # each pinned by a test of its own
+
+    def setup(job: dict) -> list[dict]:
+        steps = [step for step in job["steps"] if "uses" in step]
+        return [{**s, "with": {k: v for k, v in s["with"].items() if k not in own}} for s in steps]
+
+    floor, test = _floor_job(), _ci_jobs()["test"]
+    assert setup(floor) == setup(test)
+    assert floor["runs-on"] == test["runs-on"]
+    assert "permissions" not in floor
+
+
+def test_ci_floor_job_cannot_be_switched_off_or_made_non_blocking() -> None:
+    """Bug: `if: false` or `continue-on-error: true` on the job or on one of its steps, or an
+    added step that changes the environment, and the floor is untested while CI stays green.
+    Any key or step beyond these fails here."""
+    job = _floor_job()
+    assert set(job) == {"runs-on", "steps"}
+    assert [set(step) for step in job["steps"]] == [
+        {"uses", "with"},  # checkout
+        {"uses", "with"},  # setup-uv
+        {"run"},  # lock
+        {"run"},  # sync
+        {"run"},  # the version assert
+        {"run", "env"},  # pytest
+    ]
+
+
+def test_ci_floor_job_does_not_share_the_uv_cache() -> None:
+    """Bug: a job that installs releases outside the committed lock saves the Actions cache the
+    other jobs restore."""
+    (setup,) = [s for s in _floor_job()["steps"] if "setup-uv@" in s.get("uses", "")]
+    assert setup["with"].get("enable-cache") is False
+
+
+@pytest.mark.parametrize(("offset", "passes"), [(0, True), (-1, False), (1, False)])
+def test_ci_floor_job_stops_when_another_transformers_is_installed(
+    tmp_path: Path, offset: int, passes: bool
+) -> None:
+    """Bug: the job only prints the version, so a lock that resolved elsewhere still reports the
+    floor as tested. Runs the job's own step against made-up package metadata."""
+    (step,) = [s["run"] for s in _floor_job()["steps"] if "importlib.metadata" in s.get("run", "")]
+    major, minor, patch = (int(part) for part in _floor("transformers").split("."))
+    installed = f"{major}.{minor + offset}.{patch}"
+    info = tmp_path / "site" / "transformers-0.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: transformers\nVersion: {installed}\n"
+    )
+    uv = tmp_path / "bin" / "uv"  # stands in for `uv run python ...`
+    uv.parent.mkdir()
+    uv.write_text(f'#!/bin/sh\nshift 2\nexec "{sys.executable}" "$@"\n')
+    uv.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{uv.parent}:{os.environ['PATH']}",
+        "PYTHONPATH": str(tmp_path / "site"),
+    }
+    done = subprocess.run(
+        ["bash", "-e", "-c", step], env=env, capture_output=True, text=True, check=False
+    )
+    assert (done.returncode == 0) is passes, done.stderr
+    assert installed in done.stdout
 
 
 # --- the built-sdist check (scripts/check_sdist.py, run on the real tarball in CI) ----------

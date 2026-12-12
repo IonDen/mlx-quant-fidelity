@@ -79,6 +79,13 @@ class UntrustedModelCodeError(QuantFidelityError):
     """The repo's config.json names its own model code, which mlx-lm would execute on load."""
 
 
+class TransformersVersionError(QuantFidelityError):
+    """The installed transformers is missing, unreadable or older than the supported floor.
+
+    Raised before any request or model load, whatever ``allow_custom_code`` says.
+    """
+
+
 class ModelNotAccessibleError(QuantFidelityError):
     """A model's config.json could not be fetched or read (typo, gated repo, offline, bad path).
 
