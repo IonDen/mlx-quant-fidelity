@@ -36,6 +36,9 @@ dependencies = [
   "numpy>=1.26",
   "huggingface-hub>=0.24",
   "pyarrow>=14.0.1",
+  # the first release with the fix for CVE-2026-80047 (a runtime check refuses older ones)
+  "transformers>=5.17.0",
+  "packaging>=20.0",
 ]
 
 [project.scripts]

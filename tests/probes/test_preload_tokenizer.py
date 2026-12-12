@@ -7,11 +7,14 @@ tokenizer for the repo. The committed fixtures are trimmed copies of ``config.js
 ``tokenizer_config.json`` of every Hub repo the project names, at a pinned revision.
 """
 
+import importlib.metadata
 import json
 import warnings
 from pathlib import Path
 
 import pytest
+from packaging.version import Version
+from tests._hub_http import hub_http_client
 
 from mlx_quant_fidelity.errors import UntrustedModelCodeError
 from mlx_quant_fidelity.probes import _preload
@@ -27,6 +30,27 @@ _REMOTE_ONLY = {
 }
 # A model type transformers does not know, so no config-level tokenizer applies.
 _UNKNOWN = {"model_type": "moonlight_custom"}
+
+# The one named repo whose answer depends on the installed transformers.
+_MOONLIGHT = "mlx-community__Moonlight-16B-A3B-Instruct-4-bit"
+
+
+def _moonlight_decision(transformers_version: str) -> str:
+    """What transformers (5.17.0 or newer) does with Moonlight when remote code is not trusted.
+
+    Below 5.22.0 it ignores the tokenizer code a deepseek_v3 repo ships and builds a tokenizer
+    of its own: ``"passed"``. 5.22.0 took deepseek_v3 off that list, so AutoTokenizer needs the
+    repo's code: ``"refused"``.
+    """
+    return "refused" if Version(transformers_version) >= Version("5.22.0") else "passed"
+
+
+_MOONLIGHT_DECISION = _moonlight_decision(importlib.metadata.version("transformers"))
+
+
+def _known_decision(fixture: Path) -> str:
+    """The known answer for a named repo: Moonlight's depends on the release, the rest pass."""
+    return _MOONLIGHT_DECISION if fixture.stem == _MOONLIGHT else "passed"
 
 
 @pytest.fixture(autouse=True)
@@ -58,7 +82,6 @@ def _serve_hub(monkeypatch, tmp_path, config, tokenizer_config, *, sha=_SHA, fai
 
     A missing file raises the Hub's 404 entry error; ``fail`` is raised for tokenizer_config.json.
     """
-    import httpx
     import huggingface_hub
     from huggingface_hub.errors import RemoteEntryNotFoundError
 
@@ -75,7 +98,8 @@ def _serve_hub(monkeypatch, tmp_path, config, tokenizer_config, *, sha=_SHA, fai
             raise fail
         path = snap / filename
         if not path.exists():
-            response = httpx.Response(404, request=httpx.Request("GET", "https://huggingface.co/x"))
+            http = hub_http_client()
+            response = http.Response(404, request=http.Request("GET", "https://huggingface.co/x"))
             raise RemoteEntryNotFoundError(f"404 for {filename}", response=response)
         return str(path)
 
@@ -85,7 +109,7 @@ def _serve_hub(monkeypatch, tmp_path, config, tokenizer_config, *, sha=_SHA, fai
 
 _Failure = tuple[type[Exception], str]
 
-# A failure transformers 5.12 raises only after it decided the tokenizer is local: the fixtures
+# A failure transformers raises only after it decided the tokenizer is local: the fixtures
 # omit the vocab files, so building the chosen local tokenizer fails. Accepted for every case.
 _PAST_THE_DECISION: tuple[_Failure, ...] = (
     (ValueError, "Couldn't instantiate the backend tokenizer"),
@@ -124,11 +148,20 @@ def _transformers_decision(repo_dir: Path, *, also_passed: tuple[_Failure, ...] 
     return "passed"
 
 
+def _check_decision(repo_dir: Path) -> str:
+    """The pre-load check's answer without the opt-in, in the oracle's words."""
+    try:
+        _preload.preload_check(str(repo_dir), None, allow_custom_code=False)
+    except UntrustedModelCodeError as exc:
+        return "refused" if "--allow-custom-code" in str(exc) else f"other: {exc}"
+    return "passed"
+
+
 def _load_fixture(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
-# --- 1. every repo the project names still passes -------------------------------------------
+# --- 1. every repo the project names gets its known answer ------------------------------------
 
 
 def test_the_fixture_set_covers_the_named_repos():
@@ -136,7 +169,7 @@ def test_the_fixture_set_covers_the_named_repos():
     names = {p.stem for p in _REAL}
     assert len(names) == 28
     for must in (
-        "mlx-community__Moonlight-16B-A3B-Instruct-4-bit",
+        _MOONLIGHT,
         "mlx-community__Llama-3.2-1B-Instruct-4bit",
         "mlx-community__Qwen3-4B-Instruct-2507-DDWQ",
         "mlx-community__gemma-3-1b-it-4bit",
@@ -149,18 +182,52 @@ def test_the_fixture_set_covers_the_named_repos():
         assert len(src["revision"]) == 40
 
 
+@pytest.mark.parametrize(
+    ("version", "decision"),
+    [
+        ("5.17.0", "passed"),
+        ("5.21.1", "passed"),  # the last release before the change
+        ("5.22.0", "refused"),
+        ("5.22.1", "refused"),
+        ("5.100.0", "refused"),
+    ],
+)
+def test_the_known_moonlight_answer_changes_at_transformers_5_22_0(version, decision):
+    """Bug: the boundary is one release off or compared as text, so the tests below expect the
+    wrong answer on a transformers other than the one installed here."""
+    assert _moonlight_decision(version) == decision
+
+
 @pytest.mark.parametrize("fixture", _REAL, ids=[p.stem for p in _REAL])
-def test_every_repo_that_loads_today_passes_the_check(monkeypatch, tmp_path, fixture):
-    """Bug: refusing on `auto_map` alone (Moonlight carries one, yet transformers loads its
-    tokenizer locally for a deepseek_v3 config), or treating a built-in class as remote."""
+def test_every_named_repo_gets_its_known_answer_before_any_weight_request(
+    monkeypatch, tmp_path, fixture
+):
+    """Bug: treating a built-in class as remote, or answering for Moonlight (repo tokenizer code,
+    deepseek_v3 config) without asking the installed transformers; or requesting more than the
+    two small files before the answer."""
     data = _load_fixture(fixture)
     repo = data["_source"]["repo"]
     requested = _serve_hub(
         monkeypatch, tmp_path, data["config.json"], data.get("tokenizer_config.json")
     )
-    result = _preload.preload_check(repo, None, allow_custom_code=False)
-    assert result.revision == _SHA
+    if _known_decision(fixture) == "refused":
+        with pytest.raises(UntrustedModelCodeError, match="--allow-custom-code"):
+            _preload.preload_check(repo, None, allow_custom_code=False)
+    else:
+        assert _preload.preload_check(repo, None, allow_custom_code=False).revision == _SHA
     assert [f for _, f, _ in requested] == ["config.json", "tokenizer_config.json"]
+
+
+def test_moonlight_passes_with_the_opt_in_on_every_transformers(monkeypatch, tmp_path):
+    """Bug: the opt-in does not lift the tokenizer refusal, so Moonlight cannot be measured at
+    all on transformers 5.22.0 or newer."""
+    data = _load_fixture(FIXTURES / f"{_MOONLIGHT}.json")
+    requested = _serve_hub(
+        monkeypatch, tmp_path, data["config.json"], data["tokenizer_config.json"]
+    )
+    result = _preload.preload_check(data["_source"]["repo"], None, allow_custom_code=True)
+    assert result.revision == _SHA
+    assert [f for _, f, _ in requested] == ["config.json"]
 
 
 # --- the decision, against real transformers --------------------------------------------------
@@ -206,14 +273,14 @@ _CASES = [
         True,
     ),
     ("remote class, config type with a tokenizer", {"model_type": "qwen3"}, _REMOTE_ONLY, False),
-    # transformers 5.12 maps no tokenizer to the llama config type: only the class name decides.
+    # A config type transformers knows but maps no tokenizer to: only the class name decides.
     ("remote class, llama config", {"model_type": "llama"}, _REMOTE_ONLY, True),
     ("remote class, config type without a tokenizer", {"model_type": "resnet"}, _REMOTE_ONLY, True),
     (
         "remote class, deepseek_v3 config (Moonlight)",
         {"model_type": "deepseek_v3"},
         _REMOTE_ONLY,
-        False,
+        _MOONLIGHT_DECISION == "refused",
     ),
     ("auto_map without AutoTokenizer", _UNKNOWN, {"auto_map": {"AutoConfig": "c.C"}}, False),
     ("no auto_map", _UNKNOWN, {"tokenizer_class": "TikTokenTokenizer"}, False),
@@ -248,23 +315,23 @@ def test_the_check_refuses_exactly_where_transformers_does(
     tmp_path, case, config, tokenizer_config, refused
 ):
     """Bug: any drift from transformers' has_remote_code / has_local_code rule; each case also
-    asks real transformers 5.12, so the expected value is upstream's, not this module's."""
+    asks the installed transformers, so the expected value is upstream's, not this module's."""
     repo = _write_repo(tmp_path / "repo", config, tokenizer_config)
     decision = _transformers_decision(repo, also_passed=_CASE_ALSO_PASSED.get(case, ()))
     assert decision == ("refused" if refused else "passed")
-    if refused:
-        with pytest.raises(UntrustedModelCodeError, match="--allow-custom-code"):
-            _preload.preload_check(str(repo), None, allow_custom_code=False)
-    else:
-        _preload.preload_check(str(repo), None, allow_custom_code=False)
+    assert _check_decision(repo) == decision
 
 
 @pytest.mark.parametrize("fixture", _REAL, ids=[p.stem for p in _REAL])
-def test_transformers_itself_loads_every_named_repo_without_remote_code(tmp_path, fixture):
-    """Bug: a fixture that really needs remote code sits in the 'loads today' list."""
+def test_transformers_and_the_check_give_every_named_repo_its_known_answer(tmp_path, fixture):
+    """Bug: the known answer is not the installed transformers' one (a repo that needs remote
+    code is listed as passing, or Moonlight's answer changed again), or the check differs from
+    transformers on a real repo."""
     data = _load_fixture(fixture)
     repo = _write_repo(tmp_path / "repo", data["config.json"], data.get("tokenizer_config.json"))
-    assert _transformers_decision(repo) == "passed"
+    decision = _transformers_decision(repo)
+    assert decision == _known_decision(fixture)
+    assert _check_decision(repo) == decision
 
 
 # --- 2. a remote-code tokenizer is refused, unless opted in -----------------------------------

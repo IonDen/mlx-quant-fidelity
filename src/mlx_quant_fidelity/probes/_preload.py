@@ -1,4 +1,8 @@
-"""Pre-load checks: read a model's config.json and refuse untrusted code before any `load`.
+"""Pre-load checks: refuse an unsupported transformers or untrusted code before any `load`.
+
+Every check starts with the installed transformers: a release older than ``MIN_TRANSFORMERS`` is
+refused before the first request, because some of those can run a repo's code despite the checks
+below.
 
 mlx-lm's loader executes the Python file a config names under `model_file`. Every measurement
 entry point therefore reads `config.json` first (a few KB, no weights) and refuses such a repo
@@ -9,13 +13,49 @@ before anything touches the GPU.
 """
 
 import importlib
+import importlib.metadata
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mlx_quant_fidelity.errors import ModelNotAccessibleError, UntrustedModelCodeError
+from packaging.version import Version
+
+from mlx_quant_fidelity.errors import (
+    ModelNotAccessibleError,
+    TransformersVersionError,
+    UntrustedModelCodeError,
+)
+
+# The first transformers release with the fix for CVE-2026-80047. pyproject.toml states the same
+# floor; this one also covers an environment where transformers was downgraded afterwards.
+MIN_TRANSFORMERS = "5.17.0"
+
+
+def require_supported_transformers() -> None:
+    """Raise TransformersVersionError unless transformers ``MIN_TRANSFORMERS`` or newer is installed.
+
+    Reads the installed metadata and never imports transformers. A missing package, or a version
+    that cannot be read, is refused too. A pre-release of the floor counts as older.
+    """
+    installed: str | None = None
+    try:
+        installed = importlib.metadata.version("transformers")
+        version = Version(installed)
+        if version >= Version(MIN_TRANSFORMERS):
+            return
+        found = f"transformers {version} is installed"
+    except importlib.metadata.PackageNotFoundError:
+        found = "transformers is not installed"
+    except Exception:  # broken metadata or no valid version: refuse, never guess
+        found = f"the installed transformers has an unreadable version ({installed!r})"
+    raise TransformersVersionError(
+        f"{found}, but mlx-quant-fidelity needs {MIN_TRANSFORMERS} or newer: older releases lack "
+        "the fix for CVE-2026-80047, and releases before 5.5.0 can also let a model repo run its "
+        f'own code during load. Run: pip install -U "transformers>={MIN_TRANSFORMERS}" '
+        f'(with uv: uv pip install -U "transformers>={MIN_TRANSFORMERS}")'
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,8 +156,9 @@ def read_model_config(model: str, revision: str | None = None) -> dict[str, obje
     A local directory is read from disk and never sent to the Hub. Anything else is fetched
     with ``hf_hub_download``, which falls back to the local cache on a connection error by
     itself — so ``local_files_only`` is deliberately not passed (offline use with a warm cache
-    keeps working).
+    keeps working). An unsupported transformers is refused before the fetch.
     """
+    require_supported_transformers()
     return _fetch_config(model, revision)[0]
 
 
@@ -170,7 +211,7 @@ def _fetch_tokenizer_config(model: str, revision: str | None) -> object:
 
 
 def _has_local_tokenizer(model_type: str, class_name: str | None) -> bool:
-    """Mirror transformers 5.12's ``has_local_code`` (plus its wrong-hub-class override).
+    """Mirror transformers 5.17's ``has_local_code`` (plus its wrong-hub-class override).
 
     Reads transformers' own registries, so the answer moves with the installed version.
     """
@@ -199,7 +240,7 @@ def _tokenizer_needs_remote_code(tokenizer_config: object, config: dict[str, obj
 
     That is an ``AutoTokenizer`` entry in ``tokenizer_config.json``'s ``auto_map`` (a dict, or
     the legacy ``[slow, fast]`` list) and no local tokenizer: neither the config's model type nor
-    the named ``tokenizer_class`` is one transformers or mlx-lm provides. transformers 5.12
+    the named ``tokenizer_class`` is one transformers or mlx-lm provides. transformers 5.17
     takes remote tokenizer code from ``tokenizer_config.json`` only, never from ``config.json``.
     Every shape it would not refuse cleanly passes, and the load decides.
     """
@@ -233,12 +274,14 @@ def _tokenizer_refusal(model: str) -> str:
 def preload_check(
     model: str, revision: str | None, *, allow_custom_code: bool, check_tokenizer: bool = True
 ) -> PreloadResult:
-    """Read the configs and refuse custom code; return the config and the commit checked.
+    """Refuse an unsupported transformers, then custom code; return the config and its commit.
 
+    The transformers check comes first, before any request, and the opt-in does not lift it.
     Fetches ``config.json`` and, without the opt-in, ``tokenizer_config.json`` at the same
     commit: nothing else, so a refusal comes before any weight download. A caller that never
     loads a tokenizer passes ``check_tokenizer=False`` and only ``config.json`` is fetched.
     """
+    require_supported_transformers()
     config, resolved = _fetch_config(model, revision)
     refuse_custom_code(config, model=model, allow_custom_code=allow_custom_code)
     if check_tokenizer and not allow_custom_code:
@@ -261,8 +304,10 @@ def load_checked(
     """Call mlx-lm's ``load`` with the tokenizer's remote code governed by ``allow_custom_code``.
 
     Passes ``tokenizer_config={"trust_remote_code": allow_custom_code}`` so transformers never
-    prompts, and turns its refusal into UntrustedModelCodeError when no opt-in was given.
+    prompts, and turns its refusal into UntrustedModelCodeError when no opt-in was given. An
+    unsupported transformers is refused first, opt-in or not, and ``load`` is never called.
     """
+    require_supported_transformers()
     try:
         return load(model, tokenizer_config={"trust_remote_code": allow_custom_code}, **kwargs)
     except ValueError as exc:
