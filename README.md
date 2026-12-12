@@ -252,7 +252,9 @@ print(report.kv_method, report.kl.mean, report.drift_footing)
 
 Every command reads the model's `config.json` before loading any weights. mlx-lm runs the Python file a repo names under `model_file` when it loads the model, so a repo whose config names one is refused unless you pass `--allow-custom-code`. Use the flag only for repos you trust. The model is then loaded at exactly the commit whose `config.json` was checked. Invalid method parameters, a missing TurboQuant install and a TurboQuant method that does not fit the model's cache layout are also caught here, before a download starts.
 
-`--allow-custom-code` also covers a tokenizer that needs its own code. On transformers 5.4.0 or later the refusal (exit code 2) comes before any weight download. On an older version it comes at the model load, after the weights have downloaded and loaded and before any code from the repo has run. [docs/cli-reference.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/cli-reference.md#tokenizer-code-check) has the rest.
+`--allow-custom-code` also covers a tokenizer that needs its own code. The refusal (exit code 2) comes before any weight download. A tokenizer the check cannot classify is still refused at the model load, before any code from the repo has run. [docs/cli-reference.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/cli-reference.md#tokenizer-code-check) has the rest.
+
+The tool needs `transformers>=5.17.0`, because older releases lack the fix for CVE-2026-80047, among others. With an older one installed, every command that would read or load a model stops before any download, with exit code 2, and the message gives the upgrade command. Two more fixes need transformers 5.25.0 and huggingface-hub 2.4; if nothing else you use needs an older huggingface-hub, run `pip install -U "transformers>=5.25.0"`. The [CHANGELOG](https://github.com/IonDen/mlx-quant-fidelity/blob/main/CHANGELOG.md) has the details.
 
 `compare` records a target it cannot read as a failed row and carries on with the rest. A shared reference it cannot read (`compare weights`), or an unreadable model (`compare kv`), is exit 2, since no row could be measured.
 
@@ -267,7 +269,7 @@ Every entry point, the Python API included, caps MLX's wired memory and its buff
 
 ## Status
 
-0.12.1, released on PyPI as `mlx-quant-fidelity`, is a bug-fix release. A run that cannot work, because a TurboQuant method does not fit the model or a tokenizer needs its own code, is now refused before the weights download (the tokenizer check needs transformers 5.4.0 or later). Every release is in [CHANGELOG.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/CHANGELOG.md), and what comes next is in [ROADMAP.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/ROADMAP.md).
+0.12.2, released on PyPI as `mlx-quant-fidelity`, is a security release: it requires `transformers>=5.17.0` and refuses an older one before any download. A run that cannot work, because a TurboQuant method does not fit the model or a tokenizer needs its own code, is refused before the weights download in most cases. Every release is in [CHANGELOG.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/CHANGELOG.md), and what comes next is in [ROADMAP.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/ROADMAP.md).
 
 Questions and shared results go to [GitHub Discussions](https://github.com/IonDen/mlx-quant-fidelity/discussions), bugs to [Issues](https://github.com/IonDen/mlx-quant-fidelity/issues).
 
