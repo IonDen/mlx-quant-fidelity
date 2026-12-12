@@ -3,6 +3,33 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.2] - 2026-12-13
+
+A security release. If `pip show transformers` reports anything older than 5.17.0, upgrade: `pip install -U mlx-quant-fidelity`, or `uv pip install -U mlx-quant-fidelity` (`uv tool upgrade mlx-quant-fidelity` for a tool install). Two things may surprise you. The newest transformers moves huggingface-hub from 1.x to 2.x (transformers 5.17.0 itself still takes 1.x). And some models now need `--allow-custom-code` (see Changed). The release adds one exception class, `TransformersVersionError`, and changes no other API.
+
+### Security
+
+- The package now requires `transformers>=5.17.0`. Earlier releases named no minimum, although they load every model you name through mlx-lm, which uses transformers.
+- Two published transformers advisories let a model repository's `config.json` run code while transformers loads it: [GHSA-fgcw-684q-jj6r](https://github.com/advisories/GHSA-fgcw-684q-jj6r) (releases before 5.5.0, even with `trust_remote_code=False`) and [GHSA-29pf-2h5f-8g72](https://github.com/advisories/GHSA-29pf-2h5f-8g72) (before 5.3.0). We have not traced whether either of these two can be reached through this package, and the minimum removes the question.
+- 5.17.0 also brings the fixes for [GHSA-x9r9-c232-4q39](https://github.com/advisories/GHSA-x9r9-c232-4q39), [GHSA-xrqw-3rrv-vx5w](https://github.com/advisories/GHSA-xrqw-3rrv-vx5w) and [GHSA-69w3-r845-3855](https://github.com/advisories/GHSA-69w3-r845-3855). For GHSA-x9r9-c232-4q39 (CVE-2026-80047), GitHub lists versions up to 5.8.1 and names no fixed one, and [the NVD entry](https://nvd.nist.gov/vuln/detail/CVE-2026-80047) lists versions up to 5.16.1. The fix first shipped in 5.17.0, which is why the minimum is 5.17.0 and not an earlier release.
+- Other transformers advisories exist. As of 2026-12-12 we know of two that 5.17.0 does not cover. Their fixes first shipped in transformers 5.25.0: [GHSA-p9cj-vqc4-6qf6](https://github.com/advisories/GHSA-p9cj-vqc4-6qf6) (the `transformers serve` command loads any model a client names, even when the server is pinned to one) and [GHSA-fv5v-hfxp-5379](https://github.com/advisories/GHSA-fv5v-hfxp-5379) (a checkpoint's index file can make transformers read files outside the model folder; the advisory names no fixed version).
+- This release does not require 5.25.0, because transformers 5.25.0 needs huggingface-hub 2.4 or newer, and requiring it would shut out environments that hold huggingface-hub at an older version, such as 1.x. If nothing else you use needs an older huggingface-hub, move to 5.25.0 or newer: `pip install -U "transformers>=5.25.0"`, or `uv pip install -U "transformers>=5.25.0"`. A fresh install already gets a newer one (5.27.1 on 2026-12-12).
+- If an older transformers is installed anyway, every command that would read or load a model now stops before any download, with or without `--allow-custom-code`. It exits with code 2, and the message names the installed version and the upgrade commands, for pip and for uv. The Python API raises the new `TransformersVersionError`, a `QuantFidelityError` in `mlx_quant_fidelity.errors`.
+
+### Fixed
+
+- With newer huggingface-hub releases (2.x and late 1.x), a cached model counted as incomplete when only files that mlx-lm does not download, such as the README, were missing. Offline, `weights` then skipped its memory check with a warning, the report had no model size, and `compare weights` could not rank that model. The size is read again.
+- A partly downloaded model whose shard index is missing is no longer taken for a smaller one. Its size counts as unknown.
+
+### Changed
+
+- The package declares `packaging>=20.0`, which it uses to compare versions. transformers already installs it.
+- Transformers 5.22.0 stopped using its own tokenizer for 13 model types, among them `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `janus` and `step3p5`. A repo of such a type whose tokenizer is code in the repo, Moonlight for example, is now refused before the download unless you pass `--allow-custom-code` (Python: `allow_custom_code=True`). Versions before 5.22.0 load it as before. Use the flag only for repos you trust.
+
+### Known issue
+
+- With mlx-lm 0.32.2, `--quantize-start` above 0 stops with an error for the `turboquant`, `turboquant-vonly` and `affine` methods and for `--control`. The report's measured bytes per token also counts unused buffer space, so it is too high. KL, flip rate, perplexity and the ranking cost are not affected. 0.12.1 has the same problem; mlx-lm 0.31.3 does not.
+
 ## [0.12.1] - 2026-11-13
 
 A bug-fix release. Two refusals that used to come after the weights had downloaded and loaded now come before the download, so a run that cannot work no longer costs you the download. The tokenizer check makes at most one extra small request, for `tokenizer_config.json`, and `preload_check` gains one optional keyword, `check_tokenizer`. `youtu_llm` now gets its cost and memory check. Exit codes change in two cases: a connection that drops while `config.json` downloads, or a very deeply nested `config.json`, now end with the tool's own error and exit code 2, where they used to print "internal error" and exit 1. Existing Python calls, dependencies and every cost on other models do not change.
