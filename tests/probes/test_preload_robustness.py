@@ -254,7 +254,7 @@ NEWEST_DEPS = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "n
 
 
 CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
-SETUP_UV = "astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86"
+SETUP_UV = "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951"
 
 
 def _newest_deps() -> tuple[dict, dict, list[dict]]:

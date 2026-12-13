@@ -22,9 +22,12 @@ jobs:
         with:
           fetch-depth: 0  # hatch-vcs needs tags/history
           persist-credentials: false
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
-          version: "0.11.2"
+          version: "0.13.15"
+          # sha256 of the Apple Silicon build of exactly this version; change the two together
+          checksum: "fd5de59c5e2bb987ee79ecfc4176973a0ad0befa8a8833e2dbf09a17678a6c21"
+          require-checksums: true  # without it a uv already cached on the runner is used unchecked
           python-version: "3.13"
           enable-cache: false  # this job installs unreviewed releases; keep them out of the shared cache
       - run: uv lock --upgrade

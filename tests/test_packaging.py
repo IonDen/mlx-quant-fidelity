@@ -11,7 +11,9 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOWS = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+WORKFLOWS = sorted(
+    p for p in (ROOT / ".github" / "workflows").iterdir() if p.suffix in {".yml", ".yaml"}
+)
 
 # The one list of Pythons the package claims to support, lowest first. The classifiers, the
 # CI test matrix, the `requires-python` floor and the README badge must all agree with it, so
@@ -66,6 +68,65 @@ def test_ci_installs_from_the_lockfile() -> None:
     syncs = re.findall(r"uv sync[^\n]*", ci)
     assert syncs, "ci.yml runs no `uv sync`"
     assert all("--locked" in s for s in syncs), syncs
+
+
+def _workflow_jobs() -> list[tuple[str, list[dict]]]:
+    """Every job of every workflow file, as (file:job, its steps)."""
+    import yaml
+
+    return [
+        (f"{wf.name}:{name}", job.get("steps", []))
+        for wf in WORKFLOWS
+        for name, job in yaml.safe_load(wf.read_text())["jobs"].items()
+    ]
+
+
+def _is_setup_uv(step: dict) -> bool:
+    return "setup-uv" in step.get("uses", "").lower()
+
+
+def test_every_setup_uv_step_installs_the_same_unaffected_uv() -> None:
+    """Bug: one job keeps another setup-uv pin or uv version, drops `version` (setup-uv then
+    picks the version itself), asks for a range, drops `checksum` (the pinned setup-uv bundles
+    none for this uv, so the job stops), or drops `require-checksums` (a uv already in the
+    runner's tool cache is then used unchecked, and without `checksum` the download is checked
+    only against a list fetched at run time). Two advisories set the lowest uv:
+    GHSA-hq85-5cpj-mr62 (before 0.13.4, uv trusts a certificate root whose intermediate keys were
+    compromised) and GHSA-vjvj-3m3f-fgmm (before 0.13.10, uv can install other file contents from
+    a crafted ZIP than pip does)."""
+    from packaging.version import Version
+
+    found = [
+        (job, step["uses"], step.get("with", {}))
+        for job, steps in _workflow_jobs()
+        for step in steps
+        if _is_setup_uv(step)
+    ]
+    versions = [(job, inputs.get("version")) for job, _, inputs in found]
+    checksums = [(job, inputs.get("checksum")) for job, _, inputs in found]
+    assert found, "no setup-uv step found"
+    assert len({uses for _, uses, _ in found}) == 1, found
+    assert [v for v in versions if not re.fullmatch(r"\d+\.\d+\.\d+", str(v[1]))] == []
+    assert len({version for _, version in versions}) == 1, versions
+    assert [v for v in versions if Version(v[1]) < Version("0.13.10")] == []
+    assert [c for c in checksums if not re.fullmatch(r"[0-9a-f]{64}", str(c[1]))] == []
+    assert len({checksum for _, checksum in checksums}) == 1, checksums
+    assert [job for job, _, inputs in found if inputs.get("require-checksums") is not True] == []
+
+
+def test_every_job_that_calls_uv_sets_it_up_first() -> None:
+    """Bug: a job runs `uv` with no setup-uv step, with one only after the first call, or with one
+    behind an `if`, so it uses whatever uv the runner has and the checks above never see it."""
+    calls_uv = re.compile(r"(?<![\w.-])uvx?(?![\w.-])")
+    callers, unprepared = [], []
+    for job, steps in _workflow_jobs():
+        calls = [i for i, step in enumerate(steps) if calls_uv.search(step.get("run", ""))]
+        if calls:
+            callers.append(job)
+            if not any(_is_setup_uv(step) and "if" not in step for step in steps[: calls[0]]):
+                unprepared.append(job)
+    assert callers, "no job calls uv"
+    assert unprepared == []
 
 
 def test_workflows_default_to_read_only_token() -> None:
