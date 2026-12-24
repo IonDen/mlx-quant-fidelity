@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from tests._hub_http import hub_http_client
 
 from mlx_quant_fidelity import cli
 from mlx_quant_fidelity.corpora.provenance import CorpusProvenance
@@ -538,9 +539,8 @@ def test_kv_cli_model_revision_threads(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _hub_response(status: int):
-    import httpx
-
-    return httpx.Response(status, request=httpx.Request("GET", "https://huggingface.co/x"))
+    http = hub_http_client()
+    return http.Response(status, request=http.Request("GET", "https://huggingface.co/x"))
 
 
 @pytest.mark.parametrize(

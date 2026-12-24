@@ -5,15 +5,21 @@ TurboQuant refusal text, and the ``check_tokenizer`` switch. No network: every H
 """
 
 import copy
+import importlib.metadata
 import json
+import os
+import shutil
+import subprocess
 import sys
 import types
+from collections.abc import Mapping
 from pathlib import Path
 
-import httpx
 import huggingface_hub
+import huggingface_hub.errors
 import mlx_lm.utils
 import pytest
+from tests._hub_http import hub_http_client
 
 from mlx_quant_fidelity.costs import KVLayout
 from mlx_quant_fidelity.errors import CacheNotQuantizableError, ModelNotAccessibleError
@@ -75,9 +81,9 @@ def test_deeply_nested_tokenizer_config_is_not_refused(tmp_path):
 
 
 def test_transport_error_on_the_tokenizer_fetch_is_unreadable(monkeypatch):
-    # bug caught: an httpx transport error escaping the narrow except list
+    # bug caught: a transport error of the hub's HTTP client escaping the narrow except list
     def _download(repo_id, filename, *, revision=None):
-        raise httpx.ConnectError("connection reset")
+        raise hub_http_client().ConnectError("connection reset")
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", _download)
     assert _preload._fetch_tokenizer_config("org/model", None) is None
@@ -122,9 +128,9 @@ def test_deeply_nested_config_is_not_a_json_object(tmp_path):
 
 
 def test_transport_error_on_the_config_fetch_is_not_accessible(monkeypatch):
-    # bug caught: an httpx transport error from hf_hub_download escaping as a raw traceback
+    # bug caught: a transport error of the hub's HTTP client escaping as a raw traceback
     def _download(repo_id, filename, *, revision=None):
-        raise httpx.ConnectError("connection refused")
+        raise hub_http_client().ConnectError("connection refused")
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", _download)
     with pytest.raises(ModelNotAccessibleError) as info:
@@ -248,7 +254,7 @@ NEWEST_DEPS = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "n
 
 
 CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
-SETUP_UV = "astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86"
+SETUP_UV = "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951"
 
 
 def _newest_deps() -> tuple[dict, dict, list[dict]]:
@@ -274,19 +280,147 @@ def test_newest_deps_job_runs_weekly_and_on_demand():
     assert {entry["cron"] for entry in triggers["schedule"]} == {"23 5 * * 1", "47 2 * * 4"}
 
 
-def test_newest_deps_job_upgrades_both_packages_and_tests_offline():
-    # bug caught: the job resolving only one of the two packages, dropping a pre-load test file,
-    # or testing against the Hub (the offline switch only in a comment, or on another step)
+def test_newest_deps_job_upgrades_the_whole_lock_and_tests_offline():
+    # bug caught: only named packages upgraded, so their locked dependencies hold them back;
+    # the lock upgraded after the sync; a pre-load test file dropped; or testing against the Hub
+    # (the offline switch only in a comment, or on another step)
     _doc, _triggers, steps = _newest_deps()
-    runs = [s.get("run", "") for s in steps]
-    assert "uv lock --upgrade-package transformers --upgrade-package mlx-lm" in runs
-    assert "uv sync --locked --group dev" in runs
+    runs = [s["run"] for s in steps if "run" in s]
+    assert runs[:2] == ["uv lock --upgrade", "uv sync --locked --group dev"]
     (pytest_step,) = [s for s in steps if "pytest" in s.get("run", "")]
     assert pytest_step["run"] == (
         "uv run pytest -q tests/probes/test_preload_tokenizer.py "
         "tests/probes/test_kv_preload_layout.py tests/probes/test_loaded_args.py"
     )
     assert pytest_step["env"] == {"HF_HUB_OFFLINE": "1"}
+
+
+def test_newest_deps_job_cannot_be_switched_off_or_made_non_blocking():
+    # bug caught: `if: false` or `continue-on-error: true` on the job or on one of its steps, or
+    # an added step that changes the environment, and drift goes unseen. Any key or step beyond
+    # these fails here.
+    doc, _triggers, steps = _newest_deps()
+    (job,) = doc["jobs"].values()
+    assert set(job) == {"runs-on", "timeout-minutes", "steps"}
+    assert [set(step) for step in steps] == [
+        {"uses", "with"},  # checkout
+        {"uses", "with"},  # setup-uv
+        {"run"},  # lock
+        {"run"},  # sync
+        {"run"},  # the printed versions
+        {"run", "env"},  # pytest
+        {"name", "run"},  # the newest-release check
+    ]
+
+
+def _run_newest_check(
+    tmp_path: Path, installed: dict[str, str], newest: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    """Run the job's own newest-release step as the runner does, with `uv` and `curl` stand-ins.
+
+    The stand-ins answer from ``installed`` and ``newest``; a package missing there fails the
+    command, like a package that is not installed or an index that cannot be reached.
+    """
+    (step,) = [s for s in _newest_deps()[2] if "pypi.org" in s.get("run", "")]
+    assert set(step) <= {"name", "run"}  # no `if`, `continue-on-error` or other shell
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    for kind, versions in (("uv", installed), ("curl", newest)):
+        for package, version in versions.items():
+            text = (
+                f"Name: {package}\nVersion: {version}\nRequires: numpy\n"
+                if kind == "uv"
+                else json.dumps({"info": {"name": package, "version": version}})
+            )
+            (bins / f"{kind}-{package}").write_text(text)
+    (bins / "uv").write_text(
+        '#!/bin/sh\n[ "$1 $2" = "pip show" ] || exit 64\nexec cat "$(dirname "$0")/uv-$3"\n'
+    )
+    (bins / "curl").write_text(
+        "#!/bin/sh\n"
+        'for url in "$@"; do :; done\n'
+        'name="${url#https://pypi.org/pypi/}"\n'
+        'exec cat "$(dirname "$0")/curl-${name%/json}"\n'
+    )
+    for name in ("uv", "curl"):
+        (bins / name).chmod(0o755)
+    script = tmp_path / "step.sh"
+    script.write_text(step["run"])
+    return subprocess.run(
+        ["bash", "-e", str(script)],
+        env={**os.environ, "PATH": f"{bins}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+NEWEST = {"transformers": "5.30.0", "mlx-lm": "0.40.1"}
+
+
+def _skip_without_jq(jq: str | None, env: Mapping[str, str]) -> bool:
+    """Skip on a developer's machine that lacks jq; in CI the tests run, and fail without it."""
+    return jq is None and "CI" not in env
+
+
+needs_jq = pytest.mark.skipif(
+    _skip_without_jq(shutil.which("jq"), os.environ), reason="the job's step parses with jq"
+)
+
+
+@pytest.mark.parametrize(
+    ("jq", "env", "skip"),
+    [
+        (None, {}, True),
+        (None, {"CI": "true"}, False),
+        ("/usr/bin/jq", {}, False),
+        ("/usr/bin/jq", {"CI": "true"}, False),
+    ],
+)
+def test_a_missing_jq_skips_the_newest_release_tests_only_outside_ci(jq, env, skip):
+    # bug caught: a runner image without jq, and the tests of the weekly check skip in CI
+    assert _skip_without_jq(jq, env) is skip
+
+
+@needs_jq
+def test_newest_deps_check_passes_on_the_newest_releases(tmp_path):
+    # bug caught: a check that is red every week, so nobody reads it
+    done = _run_newest_check(tmp_path, NEWEST, NEWEST)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@needs_jq
+@pytest.mark.parametrize(
+    "held_back",
+    [
+        {"transformers": "5.17.0"},
+        {"mlx-lm": "0.31.3"},
+        {"transformers": "5.17.0", "mlx-lm": "0.31.3"},
+    ],
+    ids=["transformers", "mlx-lm", "both"],
+)
+def test_newest_deps_check_fails_and_names_both_versions(tmp_path, held_back):
+    # bug caught: a held-back package reported green (a `!` before the command, or only the last
+    # package's result kept), or a failure that does not say which versions differ
+    done = _run_newest_check(tmp_path, {**NEWEST, **held_back}, NEWEST)
+    assert done.returncode != 0
+    errors = [line for line in done.stdout.splitlines() if line.startswith("::error::")]
+    assert len(errors) == len(held_back)
+    for line, (package, version) in zip(errors, held_back.items(), strict=True):
+        assert package in line
+        assert version in line
+        assert NEWEST[package] in line
+
+
+@needs_jq
+@pytest.mark.parametrize("gone", ["transformers", "mlx-lm"])
+@pytest.mark.parametrize("side", ["not installed", "index unreachable", "both"])
+def test_newest_deps_check_fails_when_a_version_cannot_be_read(tmp_path, gone, side):
+    # bug caught: an empty answer read as "up to date", above all when both sides are empty
+    rest = {name: version for name, version in NEWEST.items() if name != gone}
+    installed = NEWEST if side == "index unreachable" else rest
+    newest = NEWEST if side == "not installed" else rest
+    assert _run_newest_check(tmp_path, installed, newest).returncode != 0
 
 
 def test_newest_deps_checkout_keeps_no_credentials():
@@ -313,43 +447,55 @@ def test_newest_deps_job_never_writes_back():
     assert not [s for s in steps if "git push" in s.get("run", "") or "gh " in s.get("run", "")]
 
 
-# ── follow-up: an environment without httpx; the remaining raw model_type warnings ──────────
-def test_config_fetch_works_without_httpx(monkeypatch, tmp_path):
-    # bug caught: an unguarded `import httpx` in the config fetch; huggingface-hub 0.x is
-    # requests-based and does not install httpx, so every run there would fail at the import
+# ── the HTTP client: httpx2 on huggingface_hub 2.x, httpx on 1.x, neither on 0.x ─────────────
+def _install_clients(monkeypatch, *installed: str) -> dict[str, type[Exception]]:
+    """Make exactly ``installed`` importable out of httpx and httpx2; return each one's ReadError.
+
+    Each is a stand-in, whichever package this environment has, and importing the other raises
+    ImportError. The two HTTPErrors are unrelated to each other, as in the real packages, so only
+    an except list that names a client's own base catches its errors.
+    """
+    read_errors: dict[str, type[Exception]] = {}
+    for name in ("httpx", "httpx2"):
+        if name not in installed:
+            monkeypatch.setitem(sys.modules, name, None)  # makes the import raise ImportError
+            continue
+        base = type("HTTPError", (Exception,), {"__module__": name})
+        module = types.ModuleType(name)
+        module.HTTPError = base  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, name, module)
+        read_errors[name] = type("ReadError", (base,), {"__module__": name})
+    return read_errors
+
+
+@pytest.mark.parametrize(
+    "installed", [("httpx2",), ("httpx",), ()], ids=["httpx2-only", "httpx-only", "neither"]
+)
+def test_config_fetch_works_without_httpx_or_httpx2(monkeypatch, tmp_path, installed):
+    # bug caught: an unguarded `import httpx` or `import httpx2` in the config fetch;
+    # huggingface_hub brings at most one of them (2.x httpx2, 1.x httpx, the requests-based 0.x
+    # neither), so every run without the named one would fail at the import
     model = _model_dir(tmp_path, config=LLAMA_CONFIG)
-    monkeypatch.setitem(sys.modules, "httpx", None)  # makes `import httpx` raise ImportError
+    _install_clients(monkeypatch, *installed)
     assert _preload._fetch_config(str(model), None) == (LLAMA_CONFIG, None)
 
 
-def _fake_httpx2(monkeypatch) -> type[Exception]:
-    """Install a stand-in ``httpx2`` (huggingface_hub 2.0's client) and return its ReadError.
-
-    Its HTTPError is unrelated to httpx's, as in the real package, so only an except list that
-    names httpx2's own base catches it.
-    """
-
-    class HTTPError(Exception):
-        pass
-
-    class ReadError(HTTPError):
-        pass
-
-    module = types.ModuleType("httpx2")
-    module.HTTPError = HTTPError  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "httpx2", module)
-    return ReadError
-
-
-@pytest.mark.parametrize("httpx_installed", [True, False], ids=["with-httpx", "httpx2-only"])
-def test_an_httpx2_transport_error_on_the_config_fetch_is_not_accessible(
-    monkeypatch, httpx_installed
+@pytest.mark.parametrize(
+    ("installed", "raised"),
+    [
+        pytest.param(("httpx", "httpx2"), "httpx2", id="httpx2-with-httpx"),
+        pytest.param(("httpx2",), "httpx2", id="httpx2-only"),
+        pytest.param(("httpx", "httpx2"), "httpx", id="httpx-with-httpx2"),
+        pytest.param(("httpx",), "httpx", id="httpx-only"),
+    ],
+)
+def test_a_transport_error_of_either_client_on_the_config_fetch_is_not_accessible(
+    monkeypatch, installed, raised
 ):
-    # bug caught: only httpx's HTTPError in the except list, so on huggingface_hub 2.0 (httpx2)
-    # a dropped read escapes preload_check as a raw traceback
-    read_error = _fake_httpx2(monkeypatch)
-    if not httpx_installed:
-        monkeypatch.setitem(sys.modules, "httpx", None)
+    # bug caught: only one client's HTTPError in the except list (or the search ending at the
+    # first client found, or at the first one missing), so on the other huggingface_hub major a
+    # dropped read escapes preload_check as a raw traceback
+    read_error = _install_clients(monkeypatch, *installed)[raised]
 
     def _download(repo_id, filename, *, revision=None):
         raise read_error("dropped read")
@@ -362,6 +508,36 @@ def test_an_httpx2_transport_error_on_the_config_fetch_is_not_accessible(
     )
 
 
+# ── the test helper that picks the hub's client ──────────────────────────────────────────────
+@pytest.mark.parametrize("used", ["httpx", "httpx2"])
+def test_the_client_helper_follows_the_hub_when_both_clients_are_installed(monkeypatch, used):
+    # bug caught: the helper taking whichever client imports first, so the faked responses and
+    # errors come from a package huggingface_hub does not use
+    read_errors = _install_clients(monkeypatch, "httpx", "httpx2")
+    hub_error = type("HfHubHTTPError", (read_errors[used].__base__,), {})
+    assert hub_http_client(hub_error) is sys.modules[used]
+
+
+def test_the_client_helper_fails_loudly_for_a_hub_that_uses_neither_client(monkeypatch):
+    # bug caught: falling back to an installed client (or returning None) when the hub's errors
+    # come from another package, as the requests-based 0.x ones do
+    _install_clients(monkeypatch, "httpx", "httpx2")
+    requests_error = type("HTTPError", (OSError,), {"__module__": "requests.exceptions"})
+    hub_error = type("HfHubHTTPError", (requests_error,), {})
+    with pytest.raises(RuntimeError, match="neither httpx2 nor httpx"):
+        hub_http_client(hub_error)
+
+
+def test_the_client_helper_returns_the_installed_hubs_own_client():
+    # bug caught: the helper's default looking at something other than the installed hub, or a
+    # hub major that moved to another client while these tests still fake the old one
+    major = importlib.metadata.version("huggingface_hub").split(".")[0]
+    client = hub_http_client()
+    assert client.__name__ == {"1": "httpx", "2": "httpx2"}[major]
+    assert issubclass(huggingface_hub.errors.HfHubHTTPError, client.HTTPError)
+
+
+# ── the remaining raw model_type warnings ────────────────────────────────────────────────────
 @pytest.mark.parametrize("spec", ["4:64", "affine:8:4"])
 def test_unverified_head_dim_warning_cannot_be_broken_by_the_model_type(spec):
     # bug caught: the config's model_type printed raw in the "unverified" warning

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
@@ -253,13 +254,11 @@ _DEFAULT_WINDOW = 512  # the auto-loaded WikiText-2 window (matches the kv probe
 _SHARD_INDEX = "model.safetensors.index.json"
 
 
-def _missing_shard_index(path: Path) -> dict[str, Any] | None:
-    """The snapshot's shard index when it lists a shard that is not on disk, else None.
+def _usable_shard_index(path: Path) -> dict[str, Any] | None:
+    """The snapshot's shard index when it can say which shards the model has, else None.
 
-    An interrupted download leaves a subset of the shards; summing those under-sizes the model.
-    An index that is not evidence of that (unreadable or malformed JSON, no dict
-    ``weight_map``, a shard name that is not a string, or an absolute or ``..`` name) also
-    returns None, so the caller sums the shards on disk as it would without an index.
+    None for no index, unreadable or malformed JSON, no dict ``weight_map``, a shard name that is
+    not a string, or an absolute or ``..`` name: the caller goes on as it would without an index.
     """
     index_path = path / _SHARD_INDEX
     if not index_path.is_file():
@@ -274,10 +273,19 @@ def _missing_shard_index(path: Path) -> dict[str, Any] | None:
     names = list(weight_map.values())  # validated before hashing: a list or dict name is no key
     if not all(_is_relative_shard_name(name) for name in names):
         return None
-    shards = set(names)
-    if all((path / name).is_file() for name in shards):
-        return None
     return cast("dict[str, Any]", index)
+
+
+_NUMBERED_SHARD = re.compile(r"model-(\d+)-of-(\d+)\.safetensors")
+
+
+def _numbered_shards_missing(files: list[Path]) -> bool:
+    """True when files named ``model-00001-of-00003.safetensors`` do not cover their own set."""
+    parts: dict[int, set[int]] = {}
+    for file in files:
+        if match := _NUMBERED_SHARD.fullmatch(file.name):
+            parts.setdefault(int(match[2]), set()).add(int(match[1]))
+    return any(len(numbers) < total for total, numbers in parts.items())
 
 
 def _is_relative_shard_name(name: object) -> bool:
@@ -301,18 +309,36 @@ def _resolve_weight_bytes(repo: str, revision: str | None) -> int | None:
     Best-effort: returns None for an uncached HF repo (local_files_only) or any error, so a
     measurement is never aborted by a missing byte count. Mirrors mlx-lm's `model*.safetensors`
     glob (utils.py) — not all `*.safetensors`. A snapshot whose shard index lists a shard that
-    is not on disk is sized from the index's ``metadata.total_size``, or None without one.
+    is not on disk is sized from the index's ``metadata.total_size``, or None without one. With no
+    usable index, shards whose own names say that others are missing give None: an interrupted
+    download must not pass for a smaller model.
+
+    Newer huggingface_hub releases refuse a cached snapshot that lacks any file of the repo, a
+    README included, with an error that carries ``snapshot_path``. mlx-lm fetches only the files
+    it needs, so that snapshot is sized like any other: the rules above tell missing weights
+    from a missing README.
     """
     try:
         path = Path(repo)
         if not (path.exists() and path.is_dir()):
             from huggingface_hub import snapshot_download
 
-            path = Path(snapshot_download(repo, revision=revision, local_files_only=True))
-        partial = _missing_shard_index(path)
-        if partial is not None:
-            return _index_total_size(partial)
-        total = sum(f.stat().st_size for f in path.glob("model*.safetensors"))
+            try:
+                path = Path(snapshot_download(repo, revision=revision, local_files_only=True))
+            except Exception as exc:
+                # Looked up by name: older huggingface_hub releases have no such error class.
+                cached = getattr(exc, "snapshot_path", None)
+                if cached is None:
+                    return None
+                path = Path(cached)
+        files = list(path.glob("model*.safetensors"))
+        index = _usable_shard_index(path)
+        if index is None:
+            if _numbered_shards_missing(files):
+                return None
+        elif not all((path / name).is_file() for name in set(index["weight_map"].values())):
+            return _index_total_size(index)
+        total = sum(f.stat().st_size for f in files)
         return total or None
     except Exception:
         return None

@@ -58,7 +58,7 @@ That model at 8-bit KV gets a good verdict on this corpus. Each chunk scores 511
 
 The other options, including `--chunk-length` and `--quantize-start`, are in [docs/cli-reference.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/cli-reference.md#common-options).
 
-A wider window (`--chunk-length`) costs memory, not time. The 4096-token run on Llama-3.2-1B at 4-bit KV (below) peaks at 13.53 GiB, so it will not fit a 16 GB machine. The peak for every window length and the pre-flight check that refuses a window too large for your device are in [docs/measurement-principles.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#drift-by-position-depth).
+A wider window (`--chunk-length`) needs more memory. The 4096-token run on Llama-3.2-1B at 4-bit KV (below) peaks at 13.53 GiB, so it will not fit a 16 GB machine. The peak for every window length and the pre-flight check that refuses a window too large for your device are in [docs/measurement-principles.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#drift-by-position-depth).
 
 ## Does this apply to you?
 
@@ -122,7 +122,7 @@ On Llama-3.2-1B at 4-bit KV (M1 Max, WikiText-2 test, `--chunk-length 4096 --max
 
 ## How much does weight quantization cost?
 
-Same corpus and recipe: a quantized repo scored against a higher-precision reference repo. Reproduce any row with `mlx-quant-fidelity weights <quant> --reference <reference> --max-chunks 100`; the committed reports are under [`_artifacts/samples/weights/`](https://github.com/IonDen/mlx-quant-fidelity/blob/main/_artifacts/samples/weights). These rows use the 0.5.0 report format, which has no measured-geometry column.
+Same corpus and recipe: a quantized repo scored against a higher-precision reference repo. Reproduce any row with `mlx-quant-fidelity weights <quant> --reference <reference> --max-chunks 100`; the committed reports are under [`_artifacts/samples/weights/`](https://github.com/IonDen/mlx-quant-fidelity/blob/main/_artifacts/samples/weights). These five rows were recorded with the 0.5.0 report format and are kept as recorded; that format has no measured-geometry column.
 
 | Model | quant | reference | KL mean (nats) | flip rate | perplexity Δ | verdict |
 |---|---|---|---|---|---|---|
@@ -133,9 +133,10 @@ Same corpus and recipe: a quantized repo scored against a higher-precision refer
 | Qwen2.5-7B | 4-bit | 8-bit | 0.109 | 0.16 | +0.9 | marginal |
 
 8-bit weights are near-lossless. The 4-bit rows flip 15 to 21% of top tokens, and perplexity climbs by 0.9 to 3.5 perplexity units. The Qwen row compares 4-bit against 8-bit rather than bf16, so its drift is relative to an already-quantized reference.
+
 ### One model, five quantizations
 
-Qwen3-0.6B has a bf16 reference on the Hub, and `compare weights` scores five of its quantized repos against it (M1 Max, WikiText-2 test, 100 chunks of 512 tokens, peak 3.60 GiB across the five runs). Only the 8-bit repo is rated good (mean KL 0.0040); the 4-bit repos run from 0.1608 (`-4bit-AWQ`, marginal) to 0.3539 (`-4bit-DWQ`, bad). The plain `-4bit` and `-4bit-DWQ` repos are the same size to within 36 bytes, yet `-4bit-DWQ` has the higher mean KL, 0.3539 against 0.2538 (on mean KL only). The table, command and pinned revisions are in [docs/weight-ladders.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/weight-ladders.md#one-model-five-quantizations).
+Qwen3-0.6B has a bf16 reference on the Hub, and `compare weights` scores five of its quantized repos against it (M1 Max, WikiText-2 test, 100 chunks of 512 tokens, peak 3.60 GiB across the five runs). Only the 8-bit repo is rated good (mean KL 0.0040); the 4-bit repos run from 0.1608 (`-4bit-AWQ`, marginal) to 0.3539 (`-4bit-DWQ`, bad). The plain `-4bit` and `-4bit-DWQ` repos are the same size to within 36 bytes, yet `-4bit-DWQ` has the higher mean KL, 0.3539 against 0.2538, though it has the lower flip rate, p99 tail and perplexity change. The table, command and pinned revisions are in [docs/weight-ladders.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/weight-ladders.md#one-model-five-quantizations).
 
 ### The same ladder at 4B
 
@@ -175,11 +176,11 @@ On Llama-3.2-1B (M1 Max, WikiText-2 test, 100 chunks of 512 tokens, stress mode)
 
 ## How it works: teacher-forced paired scoring
 
-Each corpus chunk runs twice on the same tokens, once with a full-precision KV cache and once with a quantized one, and the two next-token distributions are compared position by position. Stress mode (`--quantize-start 0`, the default) quantizes from token 0; deployment mode (`--quantize-start N`) computes the first N positions on a full-precision cache, then converts the whole stored cache and scores only the positions after N. The method and both diagrams are in [docs/measurement-principles.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#teacher-forced-paired-scoring-not-generation).
+Each corpus chunk runs twice on the same tokens, once with a full-precision KV cache and once with a quantized one, and the two next-token distributions are compared position by position. Stress mode (`--quantize-start 0`, the default) quantizes from token 0; deployment mode (`--quantize-start N`) computes the first N positions on a full-precision cache, then converts the whole stored cache and scores position N and everything after it (positions are numbered from 0). The method and both diagrams are in [docs/measurement-principles.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#teacher-forced-paired-scoring-not-generation).
 
 ## What a fidelity number can't tell you
 
-- A fidelity number is specific to its corpus and context length. WikiText-2 at temperature 0 measures short-prose drift, and *Accuracy Is Not All You Need*, the paper this builds on, shows that such a score under-predicts task-specific and long-context degradation.
+- A fidelity number is specific to its corpus and context length. Short WikiText-2 windows do not show downstream task accuracy or long-context fidelity.
 - Perplexity delta is reported for continuity with llama.cpp. It is related to mean KL but scores the realized next token, so it can diverge from it and is not independent corroboration.
 - The KV probe's deployed-path drift bundles the quantizer's error with the quantized-attention kernel's numerics. `kv --control` (stock only) measures the quantizer alone, and `compare kv` ranks on that number; see [docs/measurement-principles.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#decomposing-bundled-and-quantizer-only-drift).
 - Models whose cache holds something other than plain keys and values need their own reading: [MLA models](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#mla-models-and-what-their-cache-stores) store a compressed latent, and [hybrid models](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#partial-coverage-of-hybrid-models) are measured on only some of their layers.
@@ -224,9 +225,11 @@ print(report.kv_method, report.kl.mean, report.drift_footing)
 
 Exit codes: 0 report printed; 1 `compare` measured no row, or an internal error; 2 a user error or refused run; 3 the memory watchdog stopped the run. Progress goes to stderr, so redirecting stdout keeps only the report. [The table](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/cli-reference.md#exit-codes) has the details.
 
-`--allow-custom-code` also covers a tokenizer that needs its own code. On transformers 5.4.0 or later the refusal (exit code 2) comes before any weight download; on a version older than 5.4.0 it comes at the model load, after the weights have downloaded and loaded and before any code from the repo has run. [docs/cli-reference.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/cli-reference.md#tokenizer-code-check) has the rest.
+`--allow-custom-code` also covers a tokenizer that needs its own code. The refusal (exit code 2) comes before any weight download. A tokenizer the check cannot classify is still refused at the model load, before any code from the repo has run. [docs/cli-reference.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/cli-reference.md#tokenizer-code-check) has the rest.
 
-Every entry point, the Python API included, caps MLX's wired memory and buffer cache (4 GiB) before loading. The CLI also runs a watchdog that exits with code 3 once active plus cached memory passes the device's memory size less 4 GiB; the Python API starts no watchdog. The pre-flight checks in [docs/measurement-principles.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#memory-guards) refuse an oversized run before it starts.
+The tool needs `transformers>=5.17.0`, because older releases lack the fix for CVE-2026-80047, among others. With an older one installed, every command that would read or load a model stops before any download, with exit code 2, and the message gives the upgrade command. Two more fixes need transformers 5.25.0 and huggingface-hub 2.4; if nothing else you use needs an older huggingface-hub, run `pip install -U "transformers>=5.25.0"`. The [CHANGELOG](https://github.com/IonDen/mlx-quant-fidelity/blob/main/CHANGELOG.md) has the details.
+
+Every entry point, the Python API included, caps MLX's wired memory and buffer cache (4 GiB) before loading. The CLI also runs a watchdog that exits with code 3 once active plus cached memory passes the device's memory size less 4 GiB; the Python API starts no watchdog. The watchdog is only a backstop. The pre-flight checks in [docs/measurement-principles.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#memory-guards) are what should refuse an oversized run before it starts.
 
 ## Further reading
 
@@ -237,7 +240,7 @@ Every entry point, the Python API included, caps MLX's wired memory and buffer c
 
 ## Status
 
-0.12.1 is a bug-fix release. A run that cannot work, because a TurboQuant method does not fit the model or a tokenizer needs its own code, is now refused before the weights download (the tokenizer check needs transformers 5.4.0 or later). Every release is in [CHANGELOG.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/CHANGELOG.md), and what comes next is in [ROADMAP.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/ROADMAP.md).
+0.12.2, released on PyPI as `mlx-quant-fidelity`, is a security release: it requires `transformers>=5.17.0` and refuses an older one before any download. A run that cannot work, because a TurboQuant method does not fit the model or a tokenizer needs its own code, is refused before the weights download in most cases. Every release is in [CHANGELOG.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/CHANGELOG.md), and what comes next is in [ROADMAP.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/ROADMAP.md).
 
 Questions and shared results go to [GitHub Discussions](https://github.com/IonDen/mlx-quant-fidelity/discussions), bugs to [Issues](https://github.com/IonDen/mlx-quant-fidelity/issues).
 

@@ -1,8 +1,10 @@
 name: Newest deps
 # Re-runs the pre-load decisions (the remote-code tokenizer refusal and the TurboQuant layout
-# gate) against the newest transformers and mlx-lm the pyproject ranges allow. Both decisions
-# read those packages' own registries and loaders, so a release that changes them shows up here
-# before the committed lock moves. The upgraded lock lives only in this job's checkout.
+# gate) against the newest releases of transformers and mlx-lm. Both decisions read those
+# packages' own registries and loaders, so a release that changes them shows up here before the
+# committed lock moves. The whole lock is upgraded: with only those two, the locked versions of
+# their own dependencies can hold them back. The last step fails when either is still not the
+# newest release. The upgraded lock lives only in this job's checkout.
 on:
   schedule:
     - cron: "23 5 * * 1"  # Mondays 05:23 UTC
@@ -21,14 +23,31 @@ jobs:
         with:
           fetch-depth: 0  # hatch-vcs needs tags/history
           persist-credentials: false
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
-          version: "0.11.2"
+          version: "0.13.15"
+          # sha256 of the Apple Silicon build of exactly this version; change the two together
+          checksum: "fd5de59c5e2bb987ee79ecfc4176973a0ad0befa8a8833e2dbf09a17678a6c21"
+          require-checksums: true  # without it a uv already cached on the runner is used unchecked
           python-version: "3.13"
           enable-cache: false  # this job installs unreviewed releases; keep them out of the shared cache
-      - run: uv lock --upgrade-package transformers --upgrade-package mlx-lm
+      - run: uv lock --upgrade
       - run: uv sync --locked --group dev
       - run: uv pip list | grep -E '^(transformers|mlx-lm) '
       - run: uv run pytest -q tests/probes/test_preload_tokenizer.py tests/probes/test_kv_preload_layout.py tests/probes/test_loaded_args.py
         env:
           HF_HUB_OFFLINE: "1"
+      - name: Fail when transformers or mlx-lm is not the newest release
+        run: |
+          set -o pipefail
+          stale=0
+          for package in transformers mlx-lm; do
+            installed="$(uv pip show "$package" | sed -n 's/^Version: //p')"
+            newest="$(curl -fsSL --retry 3 "https://pypi.org/pypi/$package/json" | jq -er .info.version)"
+            echo "$package: installed $installed, newest release $newest"
+            if [ "$installed" != "$newest" ]; then
+              echo "::error::$package $installed is installed, but the newest release is $newest; a dependency holds it back"
+              stale=1
+            fi
+          done
+          exit "$stale"

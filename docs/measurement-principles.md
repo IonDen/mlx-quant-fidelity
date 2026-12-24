@@ -25,9 +25,11 @@ Generation would break this. The moment quantization changes a sampled token, th
 
 Logits are large. A single position over a 128k-token vocabulary is half a megabyte in fp32, and holding full next-token distributions for the whole corpus would require roughly 125 GB — four times the machine. The chunk loop collapses logits to per-position scalars (`kl_divergence`, `top_token_flips`, `token_nll`) and calls `mx.eval` before moving on, letting the vocab-wide tensors go out of scope, so memory stays flat across the corpus.
 
-Two modes are available. Stress mode (`quantize_start=0`, the default): quantization begins at token 0 and both caches start empty, so the probe measures pure quantizer cost from the first position. Deployment mode (`quantize_start > 0`): the first N positions are computed with a full-precision cache, then the entire stored cache converts at position N. [Stress vs deployment](#stress-vs-deployment--what-each-number-measures) covers what each mode measures and where the numbers stop being comparable. Every report records which mode produced it.
+Two modes are available. Stress mode (`quantize_start=0`, the default): quantization begins at token 0 and both caches start empty, so the probe measures drift from the first position. Deployment mode (`quantize_start > 0`): the first N positions are computed with a full-precision cache, then the entire stored cache converts at position N. [Stress vs deployment](#stress-vs-deployment--what-each-number-measures) covers what each mode measures and where the numbers stop being comparable. Every report records which mode produced it.
 
 ![Diagram comparing the two measurement modes. In stress mode with quantize-start 0, the default, every position runs against a quantized cache from the very first token, and every position is scored. In deployment mode with quantize-start 5000, positions 0 through 4999 are computed against a full-precision cache; at position 5000 the entire stored cache converts to quantized and no full-precision prefix is kept; positions 5000 and beyond run against the quantized cache, and only the post-boundary positions are scored](https://raw.githubusercontent.com/IonDen/mlx-quant-fidelity/main/docs/assets/diagrams/stress-vs-deployment.svg)
+
+The diagram uses 5,000, the default of mlx-lm's generate command; in this tool N can be at most the window length minus 2.
 
 ## Full-vocab KL divergence and the tail
 
@@ -151,7 +153,7 @@ All three are on the frontier. The committed report is `_artifacts/samples/compa
 
 The cost column counts keys at 192 dimensions and values at 128, each at its own width. In all three rows it equals the bytes per token measured on the stored cache. The tool reads the two widths from the model type and config fields, and it knows them for `deepseek_v2` and `youtu_llm`. A model whose config has MLA fields under any other model type, such as DeepSeek-V3, Kimi or MiniCPM3, gets no cost, because the tool cannot state its widths from the config. A configuration scored on such a model is not ranked and is not on the frontier. The Markdown output lists it under "Excluded (not ranked)" with its KL mean, flip rate and verdict, in a line such as ``- `affine:8:4` — cost unavailable (KL mean 0.0812, flip 0.0050, verdict marginal)``. Its full report is in `--format json`, and its measured bytes per token is the stored figure. The rows above tell you what quantizing the expanded keys and values costs on this model and corpus. They say nothing about a model that caches a latent.
 
-On `deepseek_v3` the stock quantized cache does not run. Its attention expects plain arrays back from the cache, and a quantized cache hands back tuples of packed arrays and scales instead. Attention fails on the first forward with an `AttributeError` in the `deepseek_v3` attention path of mlx-lm 0.31.3 (measured on `mlx-community/Moonlight-16B-A3B-Instruct-4-bit`). The probe therefore refuses a model whose attention cannot run on the chosen cache before it scores anything. The message names the model type and suggests `affine:<k>:<v>`, which stores the latent quantized but hands attention full-precision arrays. TurboQuant is refused on a latent layout too: the tool does not model its widths, so it refuses rather than guess.
+On `deepseek_v3` the stock quantized cache does not run. Its attention expects plain arrays back from the cache, and a quantized cache hands back tuples of packed arrays and scales instead. Attention fails on the first forward with an `AttributeError` in the `deepseek_v3` attention path of mlx-lm 0.31.3 (measured on `mlx-community/Moonlight-16B-A3B-Instruct-4-bit`; with transformers 5.22.0 or later, Moonlight's own tokenizer code needs `--allow-custom-code` before a run gets that far). The probe therefore refuses a model whose attention cannot run on the chosen cache before it scores anything. The message names the model type and suggests `affine:<k>:<v>`, which stores the latent quantized but hands attention full-precision arrays. TurboQuant is refused on a latent layout too: the tool does not model its widths, so it refuses rather than guess.
 
 The `affine` method dequantizes on fetch, and it does run. On Moonlight (27 layers, `deepseek_v3`) it ran end to end on the latent cache. Over 64 synthetic tokens (`mx.arange(1, 65) % vocab`, batch 1, no tokenizer):
 
@@ -251,11 +253,11 @@ Neither external result is directly comparable to the table above. Both study ge
 
 ## Reading the KV-cache and weight cost tables
 
-The [README](../README.md) shows a chart and two tables of what KV-cache and weight quantization cost. This section says how to read them.
+The [README](../README.md) shows a chart and two tables of what KV-cache and weight quantization cost.
 
 Bar length is mean KL divergence alone. Bar color is the overall verdict, which also weighs the p99 tail and the top-token flip rate, so a short bar can still be amber, and the 4-bit Llama-3.2-3B bar is red inside the amber band. [docs/threshold-policy.md](threshold-policy.md) lists the ceilings.
 
-The weight rows come from WikiText-2 test, 100 chunks of 512 tokens, stress mode, on an M1 Max with 32 GB; the committed reports are under [`_artifacts/samples/weights`](https://github.com/IonDen/mlx-quant-fidelity/blob/main/_artifacts/samples/weights).
+The weight rows come from WikiText-2 test, 100 chunks of 512 tokens, on an M1 Max with 32 GB; the committed reports are under [`_artifacts/samples/weights`](https://github.com/IonDen/mlx-quant-fidelity/blob/main/_artifacts/samples/weights).
 
 8-bit weights are near-lossless: about 2% of top tokens flip and perplexity barely moves. Across the three 4-bit rows, 4-bit flips 15 to 21% of top tokens and perplexity climbs by 0.9 to 3.5 perplexity units, worst on Llama-3.2-1B. The Qwen2.5-7B row compares 4-bit against 8-bit rather than bf16, so its drift is relative to an already-quantized reference, not full precision. The verdict tiers are provisional, anchored to these q8 and q4 reference points on short prose rather than to downstream task accuracy.
 
