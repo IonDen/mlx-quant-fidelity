@@ -101,7 +101,9 @@ DOCS_URL = "https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/"
 
 def _heading_slugs(markdown):
     """The anchors GitHub gives the page's headings (outside code fences): lowercased,
-    punctuation other than `-` and `_` dropped, spaces turned into `-`."""
+    punctuation other than `-` and `_` dropped, spaces turned into `-`. Not modelled, both
+    failing closed (a valid anchor reads as missing; none occurs today): the `-1` suffix GitHub
+    gives a repeated heading, and a heading holding a link, whose URL characters are kept."""
     slugs, fenced = set(), False
     for line in markdown.splitlines():
         if line.startswith("```"):
@@ -112,24 +114,35 @@ def _heading_slugs(markdown):
 
 
 @pytest.mark.parametrize(
-    ("sample", "page"),
+    ("sample", "header", "page"),
     [
-        ("compare/kv-llama-3.2-1b-methods.md", "third-party-kv-cache.md"),
-        ("compare/weight-qwen3-0.6b-ladder.md", "weight-ladders.md"),
-        ("compare/weight-qwen3-4b-2507-ladder.md", "weight-ladders.md"),
+        ("compare/kv-llama-3.2-1b-methods.md", "| target |", "third-party-kv-cache.md"),
+        ("compare/weight-qwen3-0.6b-ladder.md", "| target |", "weight-ladders.md"),
+        ("compare/weight-qwen3-4b-2507-ladder.md", "| target |", "weight-ladders.md"),
+        ("llama-3.2-1b-4bit-kv4-cl4096.md", "| positions |", "measurement-principles.md"),
     ],
-    ids=["kv-llama-3.2-1b-methods", "weight-qwen3-0.6b-ladder", "weight-qwen3-4b-2507-ladder"],
+    ids=[
+        "kv-llama-3.2-1b-methods",
+        "weight-qwen3-0.6b-ladder",
+        "weight-qwen3-4b-2507-ladder",
+        "llama-3.2-1b-4bit-kv4-cl4096",
+    ],
 )
-def test_published_tables_match_committed_samples(sample, page):
-    """Each committed comparison table is published verbatim on its docs page, and the README
-    links that page. One bug per assertion:
-    - the sample loses its table (fewer than three `|` rows), so the row loop asserts nothing;
+def test_published_tables_match_committed_samples(sample, header, page):
+    """The sample's table that starts with `header` (the comparison table; the depth table of
+    the 4096-token report) is published verbatim on its docs page, and the README links that
+    page. One bug per assertion:
+    - the sample loses that table (fewer than three `|` rows), so the row loop asserts nothing;
     - the docs page is missing, so the published table is gone;
-    - a published row drifts from the committed sample (a cell edited by hand, a row dropped);
+    - a published row drifts from the committed sample (a cell edited by hand, a row dropped,
+      e.g. one of the eight depth rows);
     - the README stops linking the page, so a reader of the README never reaches the table;
     - a README link to the page is relative (`](docs/<page>`), which breaks on the PyPI page;
     - a link's `#anchor` names no heading on the page (a renamed or misspelt section)."""
-    rows = [line for line in (SAMPLES / sample).read_text().splitlines() if line.startswith("|")]
+    tables = [
+        run for run in _table_runs((SAMPLES / sample).read_text()) if run[0].startswith(header)
+    ]
+    rows = tables[0] if len(tables) == 1 else []
     assert len(rows) >= 3  # header, separator, at least one target row
     page_path = REPO / "docs" / page
     assert page_path.is_file(), f"docs/{page} does not exist"
@@ -163,6 +176,225 @@ def test_every_readme_figure_occurs_in_a_committed_sample():
         for figure in README_FIGURE.findall(path.read_text())
     }
     assert sorted(stated - recorded) == []
+
+
+def _readme_units(markdown):
+    """The README cut into the units a figure is bound in: each fenced code block whole, and
+    every other non-blank line on its own (a README paragraph is one line; a table row is one)."""
+    units, fence = [], None
+    for line in markdown.splitlines():
+        if fence is not None:
+            fence.append(line)
+            if line.startswith("```"):
+                units.append("\n".join(fence))
+                fence = None
+        elif line.startswith("```"):
+            fence = [line]
+        elif line.strip():
+            units.append(line)
+    if fence is not None:
+        units.append("\n".join(fence))
+    return units
+
+
+# README unit marker -> the committed sample whose figures that unit states. A link marker is
+# the full link target, so a unit binds by the docs section it cites.
+FIGURE_BINDINGS = {
+    "# KV-fidelity: `mlx-community/Llama-3.2-3B-Instruct-4bit` @ 8-bit": "llama-3.2-3b-4bit-kv8.md",
+    "| Llama-3.2-1B | 8 |": "llama-3.2-1b-4bit-kv8.md",
+    "| Llama-3.2-3B | 8 |": "llama-3.2-3b-4bit-kv8.md",
+    "| Llama-3.2-3B | 8-bit | bf16 |": "weights/llama-3.2-3b-8bit-vs-bf16.md",
+    f"({DOCS_URL}weight-ladders.md#one-model-five-quantizations)": (
+        "compare/weight-qwen3-0.6b-ladder.md"
+    ),
+    f"({DOCS_URL}weight-ladders.md#the-same-ladder-at-4b)": "compare/weight-qwen3-4b-2507-ladder.md",
+    f"({DOCS_URL}third-party-kv-cache.md#measuring-a-third-party-kv-cache-turboquant-mlx)": (
+        "compare/kv-llama-3.2-1b-methods.md"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("marker", "sample"), list(FIGURE_BINDINGS.items()), ids=list(FIGURE_BINDINGS)
+)
+def test_readme_figures_occur_in_their_own_sample(marker, sample):
+    """The four-decimal figures of a bound README unit occur in the sample that unit cites, not
+    just in some sample. One bug per assertion:
+    - the unit loses its marker (a link removed or retargeted, e.g. the 4B ladder link dropped
+      while the 0.6B link to the same page stays) or the marker turns up twice;
+    - the unit states no four-decimal figure any more, so the binding checks nothing;
+    - a figure drifts onto another sample's value (0.0040 -> 0.0004 in the 0.6B ladder
+      paragraph; 0.0004 is printed by three other samples, so the pooled check stays green)."""
+    units = [unit for unit in _readme_units((REPO / "README.md").read_text()) if marker in unit]
+    assert len(units) == 1, f"{marker!r} is in {len(units)} README units, expected 1"
+    stated = set(README_FIGURE.findall(units[0]))
+    assert stated, f"the README unit bound to {sample} states no four-decimal figure"
+    recorded = set(README_FIGURE.findall((SAMPLES / sample).read_text()))
+    assert sorted(stated - recorded) == [], f"not in {sample}"
+
+
+def test_readme_report_excerpt_quotes_its_sample_rows():
+    """A bound README unit that is a fenced report excerpt (the Try-it output) quotes its
+    sample's `|` rows verbatim, so each value sits in its own row. Bugs:
+    - two values of the excerpt swapped (KL mean 0.0002 and KL median 0.0001), or a value moved
+      onto another row's figure (KL mean 0.0002 -> 0.0015); both stay in the sample, so the
+      figure check above stays green;
+    - the excerpt's table stops being `|` rows (indented or re-shaped), so nothing is compared."""
+    units = _readme_units((REPO / "README.md").read_text())
+    excerpts = [
+        (unit, sample)
+        for marker, sample in FIGURE_BINDINGS.items()
+        for unit in units
+        if marker in unit and unit.startswith("```")
+    ]
+    assert len(excerpts) == 1, f"{len(excerpts)} fenced README units are bound, expected 1"
+    unit, sample = excerpts[0]
+    rows = [line for line in unit.splitlines() if line.startswith("|")]
+    assert len(rows) >= 3, "the bound excerpt carries no `|` table"
+    sample_lines = set((SAMPLES / sample).read_text().splitlines())
+    assert [row for row in rows if row not in sample_lines] == [], f"not lines of {sample}"
+
+
+def test_every_readme_figure_unit_is_bound():
+    """Every README unit that states a four-decimal figure is listed in FIGURE_BINDINGS,
+    whether or not it links a source. Bugs: a new figure paragraph ships unbound, or a row with
+    no link is added to a figure table (`| Llama-3.2-1B | 4 | 0.0040 | ...`), so its figures get
+    only the pooled any-sample check."""
+    unbound = [
+        unit
+        for unit in _readme_units((REPO / "README.md").read_text())
+        if README_FIGURE.search(unit) and not any(marker in unit for marker in FIGURE_BINDINGS)
+    ]
+    assert unbound == []
+
+
+README_DOCS_LINK = re.compile(r"\]\(([^)\s]*docs/[^)\s#]*\.md(?:#[^)\s]*)?)\)")
+ABSOLUTE_DOCS_LINK = re.compile(rf"{re.escape(DOCS_URL)}([\w./-]+\.md)(?:#([\w-]+))?")
+# Any mention of a docs page, wherever it sits (a titled or reference-style link, an <a href>, a
+# bare path); a link's visible text `[...](` is stripped first, so it does not count twice.
+DOCS_PAGE_MENTION = re.compile(r"docs/[\w./-]*\.md")
+LINK_TEXT = re.compile(r"\[[^\]]*\]\(")
+
+
+def test_every_readme_docs_link_resolves_to_a_page_and_heading():
+    """Every README link to a docs/*.md page is the absolute GitHub form, names a page that
+    exists, and its #anchor names a heading on that page (fenced headings do not count). One bug
+    per assertion:
+    - a link is relative (`](docs/<page>`), which breaks on the PyPI page;
+    - a link names a page that does not exist (a renamed or misspelt page);
+    - an anchor names no heading (e.g. `cli-reference.md#exit-code` for `#exit-codes`);
+    - the scan stops reaching the six linked pages (a narrowed regex checks nothing);
+    - a docs page is named in a form the link scan does not match, so it is never checked: a
+      link with a title (`](<url> "t")`), a reference-style definition (`[x]: <url>`), an
+      `<a href>`, or a bare unlinked path."""
+    readme = (REPO / "README.md").read_text()
+    targets = README_DOCS_LINK.findall(readme)
+    mentions = DOCS_PAGE_MENTION.findall(LINK_TEXT.sub("](", readme))
+    assert len(mentions) == len(targets), (
+        f"{len(mentions)} docs page mentions, {len(targets)} links"
+    )
+    broken, pages = [], set()
+    for target in targets:
+        match = ABSOLUTE_DOCS_LINK.fullmatch(target)
+        if match is None:
+            broken.append(f"{target}: not the absolute form {DOCS_URL}<page>")
+            continue
+        page, anchor = match.groups()
+        pages.add(page)
+        page_path = REPO / "docs" / page
+        if not page_path.is_file():
+            broken.append(f"{target}: docs/{page} does not exist")
+        elif anchor is not None and anchor not in _heading_slugs(page_path.read_text()):
+            broken.append(f"{target}: no heading #{anchor} on docs/{page}")
+    assert broken == []
+    assert pages >= {
+        "cli-reference.md",
+        "measurement-principles.md",
+        "ranking-principles.md",
+        "third-party-kv-cache.md",
+        "threshold-policy.md",
+        "weight-ladders.md",
+    }
+
+
+def _table_runs(markdown):
+    """Each run of consecutive `|` lines (a Markdown table), fenced or not."""
+    runs, run = [], []
+    for line in [*markdown.splitlines(), ""]:
+        if line.startswith("|"):
+            run.append(line)
+        elif run:
+            runs.append(run)
+            run = []
+    return runs
+
+
+@pytest.mark.parametrize(
+    ("sample", "page"),
+    [
+        ("compare/kv-llama-3.2-1b-methods.md", "third-party-kv-cache.md"),
+        ("compare/weight-qwen3-0.6b-ladder.md", "weight-ladders.md"),
+        ("compare/weight-qwen3-4b-2507-ladder.md", "weight-ladders.md"),
+        ("llama-3.2-1b-4bit-kv4-cl4096.md", "measurement-principles.md"),
+    ],
+    ids=[
+        "kv-llama-3.2-1b-methods",
+        "weight-qwen3-0.6b-ladder",
+        "weight-qwen3-4b-2507-ladder",
+        "llama-3.2-1b-4bit-kv4-cl4096",
+    ],
+)
+def test_published_tables_carry_no_row_their_sample_lacks(sample, page):
+    """The docs table that publishes a committed sample has no row the sample lacks. Bugs:
+    - a fabricated or hand-edited row in the published table (e.g. an extra target on the 0.6B
+      ladder, or a ninth depth bucket), which the row-presence check above cannot see;
+    - the published table is gone or split in two, so there is no single table to check."""
+    sample_runs = _table_runs((SAMPLES / sample).read_text())
+    sample_rows = {row for run in sample_runs for row in run}
+    data_rows = {row for run in sample_runs for row in run[2:]}
+    published = [
+        run
+        for run in _table_runs((REPO / "docs" / page).read_text())
+        if data_rows.intersection(run)
+    ]
+    assert len(published) == 1, f"{len(published)} tables on docs/{page} publish {sample}"
+    assert [row for row in published[0] if row not in sample_rows] == []
+
+
+def _cells(row):
+    return [cell.strip() for cell in row.split("|")[1:-1]]
+
+
+def _v2_lite_tables():
+    """The V2-Lite table of docs/measurement-principles.md and the committed sample's table,
+    both as lists of rows projected onto the page's columns, read by column name (the page's
+    `method` is the sample's `target`; the page leaves out `resident +/token` and `frontier`)."""
+    doc = (REPO / "docs" / "measurement-principles.md").read_text()
+    sample = (SAMPLES / "compare" / "kv-deepseek-v2-lite-methods.md").read_text()
+    tables = [run for run in _table_runs(doc) if run[0].startswith("| method | cost | KL mean |")]
+    assert len(tables) == 1
+    columns = ["target" if name == "method" else name for name in _cells(tables[0][0])]
+    # every figure and the verdict are compared, not just the method and cost
+    assert {"cost", "KL mean", "KL p99", "flip", "bundled KL", "verdict"} <= set(columns)
+    (sample_table,) = (run for run in _table_runs(sample) if run[0].startswith("| target |"))
+    sample_columns = _cells(sample_table[0])
+    assert set(columns) <= set(sample_columns), "a page column the sample does not have"
+    measured = [
+        [dict(zip(sample_columns, _cells(row), strict=True))[name] for name in columns]
+        for row in sample_table[2:]
+    ]
+    published = [_cells(row) for row in tables[0][2:]]
+    return published, measured
+
+
+def test_measurement_principles_v2_lite_table_has_no_extra_rows():
+    """The V2-Lite table in docs/measurement-principles.md (a column subset of the sample) has
+    no row the committed sample lacks, cell for cell. Bugs: a fabricated row (e.g. an
+    `affine:8:2` target the run never measured); a figure or verdict edited by hand on that
+    table (affine:8:4 KL mean 0.0199 -> 0.0919, 4:64 KL mean 0.2760 -> 9.9999)."""
+    published, measured = _v2_lite_tables()
+    assert len(published) >= 3
+    assert [row for row in published if row not in measured] == []
 
 
 WEIGHT_JSON = sorted((SAMPLES / "weights").glob("*.json"))
@@ -302,11 +534,8 @@ def test_v2_lite_sample_cost_equals_stored_bytes():
 
 def test_measurement_principles_table_matches_v2_lite_sample():
     """Reds if the V2-Lite table in docs/measurement-principles.md drifts from the committed
-    sample: a target's cost cell differs (e.g. the old 62.2 KB for 4:64) or a row goes missing."""
-    doc = (SAMPLES.parents[1] / "docs" / "measurement-principles.md").read_text()
-    sample = (SAMPLES / "compare" / "kv-deepseek-v2-lite-methods.md").read_text()
-    target_rows = [line for line in sample.splitlines() if line.startswith("| `")]
-    assert len(target_rows) >= 3
-    for row in target_rows:
-        target, cost = (cell.strip() for cell in row.split("|")[1:3])
-        assert f"| {target} | {cost} |" in doc, row
+    sample: a measured row goes missing from it, or one of its cells differs from the sample's
+    (the old 62.2 KB cost for 4:64, a KL figure, the verdict)."""
+    published, measured = _v2_lite_tables()
+    assert len(measured) >= 3
+    assert [row for row in measured if row not in published] == []
