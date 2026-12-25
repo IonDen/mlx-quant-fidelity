@@ -83,9 +83,10 @@ def _model(fields, **changes):
 
 
 def _corpus(window, n_chunks=1):
-    chunks = tuple(mx.arange(8) % 4 for _ in range(n_chunks))
+    length = min(8, window)
+    chunks = tuple(mx.arange(length) % 4 for _ in range(n_chunks))
     provenance = CorpusProvenance(
-        "x", "test", "org/m", window, window, "none", "drop", "raw", 8 * n_chunks
+        "x", "test", "org/m", window, window, "none", "drop", "raw", length * n_chunks
     )
     return Corpus(chunks=chunks, provenance=provenance)
 

@@ -517,7 +517,7 @@ def test_preflight_skips_when_working_set_zero(monkeypatch):
 def test_measure_weight_rejects_single_token_chunk():
     bad = Corpus(
         chunks=(mx.array([0, 1]), mx.array([2])),
-        provenance=CorpusProvenance("x", "t", "t", 1, 1, "none", "drop", "raw", 3),
+        provenance=CorpusProvenance("x", "t", "t", 2, 2, "none", "drop", "raw", 3),
     )
     with pytest.raises(CorpusError, match="at least 2 tokens"):
         measure_weight_fidelity("quant", "ref", corpus=bad)
