@@ -58,7 +58,7 @@ That model at 8-bit KV gets a good verdict on this corpus. Each chunk scores 511
 
 The other options, including `--chunk-length` and `--quantize-start`, are in [docs/cli-reference.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/cli-reference.md#common-options).
 
-A wider window (`--chunk-length`) needs more memory. The 4096-token run on Llama-3.2-1B at 4-bit KV (below) peaks at 13.53 GiB, so it will not fit a 16 GB machine. The peak for every window length and the pre-flight check that refuses a window too large for your device are in [docs/measurement-principles.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#drift-by-position-depth).
+A wider window (`--chunk-length`) needs more memory. The 4096-token run on Llama-3.2-1B at 4-bit KV (below) peaked at 13.53 GiB with an earlier release. The current pre-flight check counts 19.6 GiB for it (calculated) and refuses it on every Mac; on a 32 GB M1 Max the longest window for that model is 2931 tokens. An 8 GB Mac can be refused even at the default 512; the refusal names a window length that fits, if any. Details: [docs/measurement-principles.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#drift-by-position-depth).
 
 ## Does this apply to you?
 
@@ -118,7 +118,7 @@ In mlx-lm 0.31.3, `mlx_lm.generate --kv-bits` keeps the first 5,000 tokens in fu
 
 ## Does drift change with position depth?
 
-On Llama-3.2-1B at 4-bit KV (M1 Max, WikiText-2 test, `--chunk-length 4096 --max-chunks 12`), drift at position 4000 looks about the same as drift at position 60, so quantization cost does not build up across the window at these lengths. That is a narrow claim: 4096 tokens is short next to the contexts where other work found KV-quantization drift growing with depth. The eight-row table and the memory cost of longer windows are in [docs/measurement-principles.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#drift-by-position-depth).
+On Llama-3.2-1B at 4-bit KV (M1 Max, WikiText-2 test, `--chunk-length 4096 --max-chunks 12`), drift at position 4000 looks about the same as drift at position 60, so quantization cost does not build up across the window at these lengths. That is a narrow claim: 4096 tokens is short next to the contexts where other work found KV-quantization drift growing with depth. That run is from an earlier release; today's check refuses it. The eight-row table and the memory cost of longer windows are in [docs/measurement-principles.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#drift-by-position-depth).
 
 ## How much does weight quantization cost?
 
@@ -240,7 +240,7 @@ Every entry point, the Python API included, caps MLX's wired memory and buffer c
 
 ## Status
 
-0.12.2, released on PyPI as `mlx-quant-fidelity`, is a security release: it requires `transformers>=5.17.0` and refuses an older one before any download. A run that cannot work, because a TurboQuant method does not fit the model or a tokenizer needs its own code, is refused before the weights download in most cases. Every release is in [CHANGELOG.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/CHANGELOG.md), and what comes next is in [ROADMAP.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/ROADMAP.md).
+0.12.3, released on PyPI as `mlx-quant-fidelity`, fixes a memory check that counted too little, so it refuses some runs that 0.12.2 accepts. Its changes were not run on a real model. A run that cannot work, because a TurboQuant method does not fit the model or a tokenizer needs its own code, is refused before the weights download in most cases. Every release is in [CHANGELOG.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/CHANGELOG.md), and what comes next is in [ROADMAP.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/ROADMAP.md).
 
 Questions and shared results go to [GitHub Discussions](https://github.com/IonDen/mlx-quant-fidelity/discussions), bugs to [Issues](https://github.com/IonDen/mlx-quant-fidelity/issues).
 

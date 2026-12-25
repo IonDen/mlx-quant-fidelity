@@ -4,6 +4,7 @@
 
 ## Released
 
+- **0.12.3** — Fix. The memory check counted too little. It is stricter now, and a refusal names the longest window that fits. With mlx-lm 0.32.2, `--quantize-start` above 0 and `--allow-custom-code` work again. Not run on a real model.
 - **0.12.2** — Security. Requires transformers 5.17.0 or later and refuses an older one before any download. The offline memory check and model size work again with newer huggingface-hub releases.
 - **0.12.1** — Fix. A TurboQuant method that does not fit the model's cache layout, and a tokenizer that needs its own code, are refused before the weights download instead of after. `youtu_llm` gets its cost and memory check, where 0.12.0 showed "cost unavailable"; `baichuan_m1` and `plamo2` are still refused by every method, and their refusal messages no longer say "unknown". A connection that drops while `config.json` downloads, or a deeply nested `config.json`, end with the tool's own error and exit code 2. Costs on other models do not change.
 - **0.12.0** — Fix. The KV cost counts keys and values at their own widths, so DeepSeek-V2-Lite's cost equals the bytes its cache stores, and a model whose cache layout the tool cannot state from its config gets no cost. Costs do not change for models whose key and value widths are equal.

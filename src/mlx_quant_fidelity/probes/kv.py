@@ -81,14 +81,15 @@ MAX_CHUNK_LENGTH = 4096
 LOGITS_BUDGET_FRACTION = 0.7
 
 # Bytes-per-window multiplier: how many [positions, vocab] fp32 arrays the pre-flight counts for
-# one chunk. PROVISIONAL: 10 stays above these figures until a real model is measured on 0.32.5.
-# - Small stand-ins less their weights, MLX's buffer cache off: up to 8.5 on mlx 0.32.5 (the KL
-#   graph with nothing freed early: 8.25), 6.5 on 0.31.2. With the real cache limit, active plus
+# one chunk. PROVISIONAL until a real model is measured on mlx 0.32.1 or newer.
+# - Small stand-ins less their weights, MLX's buffer cache off (scripts/measure_scoring_peak.py):
+#   up to 8.5 on mlx 0.32.5 and 0.33.0, 6.5 on 0.31.2. With the real cache limit, active plus
 #   cached memory at the end of a chunk stayed within these figures.
-# - Llama-3.2-1B-4bit on 0.31.2 (docs/measurement-principles.md, 2026-08-09), four results
-#   evaluated together: slope ~6.6 from window 2048 to 4096, KV cache growth included, weights
-#   not. Small stand-ins peak at about 9.3 with that code; with larger arrays the peak is lower and
-#   varies, probably because mlx splits the graph over command buffers and frees some earlier.
+# - Llama-3.2-1B-4bit with the 0.12.2 step on 0.31.2 (docs/measurement-principles.md, 2026-08-09):
+#   slope ~6.6 from window 2048 to 4096, KV cache growth included, weights not. On the stand-ins
+#   that step typically peaks at about 7 to 9.5 with one chunk, and single runs can go far higher;
+#   larger arrays can read lower, probably because mlx splits the graph over command buffers and
+#   frees some earlier.
 _LOGITS_ARRAYS_PER_WINDOW = 10
 
 # Estimate above which the report carries a memory warning (the band below the hard gate).
