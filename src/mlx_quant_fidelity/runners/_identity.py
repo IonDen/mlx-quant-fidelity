@@ -17,7 +17,8 @@ from pathlib import Path
 # KV bumped to 7: the cost now counts the K and V widths separately (K 192 / V 128 on
 # deepseek_v2), so a partial costed with V at K's width must be scored again, not ranked.
 # KV bumped to 8: a stock partial written on mlx-lm 0.32.2 could hold measured bytes that include
-# unused buffer space, so it must be scored again, not resumed.
+# unused buffer space, so it must be scored again, not resumed. 8 also covers partials whose cost
+# was computed with num_key_value_heads on an MLA cache that stores expanded keys and values.
 KV_PARTIAL_SCHEMA_VERSION = 8
 WEIGHT_PARTIAL_SCHEMA_VERSION = 3  # bumped: identity now carries mlx/mlx-lm versions
 

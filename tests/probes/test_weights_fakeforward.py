@@ -293,7 +293,8 @@ def test_preflight_skips_when_size_unknown(monkeypatch):
 
 
 def _corpus(n_chunks: int, chunk_len: int = 4) -> Corpus:
-    chunks = tuple(mx.arange(chunk_len) for _ in range(n_chunks))
+    # Token ids stay below the fake models' vocabulary of 3: a target of 3 reads past the logits.
+    chunks = tuple(mx.arange(chunk_len) % 3 for _ in range(n_chunks))
     prov = CorpusProvenance(
         "x", "test", "org/m-bf16", chunk_len, chunk_len, "none", "drop", "raw", chunk_len * n_chunks
     )
@@ -649,7 +650,7 @@ def test_uncached_pair_is_preflighted_from_hub_metadata(monkeypatch):
 
 def test_preflight_counts_logits_working_set(monkeypatch):
     """Bug: the pair fits on weights alone but not once the per-chunk paired logits
-    (512 x 262144 vocab, ~3.5 GiB) are added; the weight-only check lets it through."""
+    (512 x 262144 vocab, ~5.0 GiB) are added; the weight-only check lets it through."""
     from mlx_quant_fidelity.probes import weights as w
     from mlx_quant_fidelity.probes.kv import _paired_logits_bytes
 
@@ -1225,3 +1226,101 @@ def test_measure_weight_walks_the_quant_model_leaves_once(monkeypatch):
     assert report.quant_geometry == ((4, 64, 1),)
     assert report.quant_bits_per_weight == 4.5
     assert quant.walks == 1
+
+
+def _weight_refusal(monkeypatch, window, *, reference, quant):
+    """The refusal text for a pair of that size on a 32 GB machine; None when it is let past."""
+    from mlx_quant_fidelity.probes import weights as w
+
+    calls: list[str] = []
+    _patch_loads(monkeypatch, 0, 1, calls=calls)
+    sizes = {"ref": reference, "quant": quant}
+    monkeypatch.setattr(w, "_resolve_weight_bytes", lambda repo, _revision: sizes[repo])
+    configs = {
+        "ref": {"model_type": "llama", "vocab_size": 128_256},
+        "quant": {"model_type": "llama", "vocab_size": 128_256, "quantization": {"bits": 4}},
+    }
+    monkeypatch.setattr(
+        w, "preload_check", lambda repo, _revision, **_: PreloadResult(configs[repo], None)
+    )
+
+    class _PastThePreflightError(Exception):
+        pass
+
+    def _caps():
+        raise _PastThePreflightError
+
+    monkeypatch.setattr(w, "install_memory_caps", _caps)
+    prov = CorpusProvenance("x", "test", "t", window, window, "none", "drop", "raw", 4)
+    try:
+        measure_weight_fidelity("quant", "ref", corpus=Corpus((mx.arange(4),), prov))
+    except InsufficientMemoryError as refusal:
+        return str(refusal)
+    except _PastThePreflightError:
+        return None
+    raise AssertionError("the run passed the pre-flight and installed no caps")
+
+
+def test_weight_refusal_names_the_longest_window_that_fits(monkeypatch):
+    """Bug: the text says "a smaller window" without saying which, or names a flag this command
+    lacks. Room 26,800,603,136 - 2,147,483,648 - 23 * 10**9 = 1,653,119,488 bytes over
+    10 * 128,256 * 4 = 5,130,240 a position: 322 positions, 323 tokens."""
+    pair = {"reference": 16 * 10**9, "quant": 7 * 10**9}
+    assert _weight_refusal(monkeypatch, 512, **pair) == (
+        "reference (16.0 GB) + quant (7.0 GB) + per-chunk logits working set (2.6 GB) + headroom "
+        "exceed the device working set (26.8 GB); the longest window that fits is 323 tokens "
+        "(from Python, pass a corpus built with that chunk_length); or use smaller models or a "
+        "larger machine."
+    )
+    assert _weight_refusal(monkeypatch, 323, **pair) is None
+    assert _weight_refusal(monkeypatch, 324, **pair) is not None
+    # Room for exactly 322 positions (1,651,937,280 bytes) still takes 323 tokens.
+    exact = {**pair, "quant": 7_001_182_208}
+    assert "fits is 323 tokens" in _weight_refusal(monkeypatch, 512, **exact)
+    assert _weight_refusal(monkeypatch, 323, **exact) is None
+
+
+def test_weight_refusal_says_when_the_models_alone_are_too_large(monkeypatch):
+    """Bug: a shorter window is advised for a pair that no window can fit."""
+    message = _weight_refusal(monkeypatch, 512, reference=20 * 10**9, quant=7 * 10**9)
+    assert message.endswith(
+        "exceed the device working set (26.8 GB); the two models alone are too large: use smaller "
+        "models or a larger machine."
+    )
+
+
+def test_weight_refusal_says_when_the_memory_left_is_too_small(monkeypatch):
+    """Bug: the text calls the models too large although they fit. On this machine
+    26,800,603,136 - 2,147,483,648 = 24,653,119,488 bytes take the models; the pair leaves
+    1,000,000 of them and the shortest window, two tokens, needs one position of 5,130,240."""
+    message = _weight_refusal(monkeypatch, 512, reference=16 * 10**9, quant=8_652_119_488)
+    assert message == (
+        "reference (16.0 GB) + quant (8.7 GB) + per-chunk logits working set (2.6 GB) + headroom "
+        "exceed the device working set (26.8 GB); the memory left beside the two models is too "
+        "small for even the shortest window: use smaller models or a larger machine."
+    )
+
+
+@pytest.mark.parametrize(
+    ("left", "reason"),
+    [
+        (-1, "the two models alone are too large: use"),
+        (0, "the memory left beside the two models is too small for even the shortest window: use"),
+        (5_130_239, "the memory left beside the two models is too small for even the shortest"),
+        (5_130_240, "the longest window that fits is 2 tokens"),
+    ],
+)
+def test_weight_refusal_gives_the_reason_that_holds(monkeypatch, left, reason):
+    """Bug: the line between the reasons is off by one byte, or drawn at the shortest window's
+    5,130,240 bytes instead of at the models' own size."""
+    message = _weight_refusal(monkeypatch, 512, reference=16 * 10**9, quant=8_653_119_488 - left)
+    assert f"(26.8 GB); {reason}" in message
+
+
+def test_preflight_blames_no_model_size_without_a_vocabulary():
+    """Bug: models that fit are called too large when no vocabulary says which window fits."""
+    with pytest.raises(InsufficientMemoryError) as refusal:
+        _preflight_memory(
+            quant_bytes=8_652_119_488, reference_bytes=16 * 10**9, logits_bytes=1_000_001
+        )
+    assert str(refusal.value).endswith("(26.8 GB); use smaller models or a larger machine.")

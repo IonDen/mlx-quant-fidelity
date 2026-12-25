@@ -39,13 +39,26 @@ def _reduce_pair(
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
     """Reduce two fp32 logit arrays [positions, vocab] on identical targets to per-position scalars.
 
-    Returns (kl, flips, ref_nll, quant_nll). Holds no logits beyond its own frame; the caller
-    must mx.eval the returns and let the vocab-wide logits leave scope before the next chunk.
+    Returns (kl, flips, ref_nll, quant_nll), already evaluated. Each one is evaluated before the
+    next is built, so no two of them hold their vocab-wide temporaries in one graph. Holds no
+    logits beyond its own frame; the caller must let them leave scope before the next chunk.
+
+    ``mx.eval`` can return while the buffers of its graph are still counted. The
+    ``mx.synchronize()`` after each one waits for their release, so that they do not add to the
+    peak of the next result, or of the next forward.
     """
     kl = kl_divergence(ref_logits, quant_logits)
+    mx.eval(kl)
+    mx.synchronize()
     flips = top_token_flips(ref_logits, quant_logits)
+    mx.eval(flips)
+    mx.synchronize()
     ref_nll = token_nll(ref_logits, targets)
+    mx.eval(ref_nll)
+    mx.synchronize()
     quant_nll = token_nll(quant_logits, targets)
+    mx.eval(quant_nll)
+    mx.synchronize()
     return kl, flips, ref_nll, quant_nll
 
 

@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from mlx_quant_fidelity import costs
 from mlx_quant_fidelity.costs import KVLayout, kv_bytes_per_token, kv_layout, v_dim_kwarg
 from mlx_quant_fidelity.probes import kv as kvmod
 
@@ -230,3 +231,98 @@ def test_kv_layout_mimo_v2_flash_is_not_modelled():
     assert kv_layout("mimo_v2_flash", fields.get) == KVLayout(
         k_dim=None, v_dim=None, modelled=False
     )
+
+
+# --- how many heads the cache is split into, and the memory gate's own view ------------------
+
+# Four key-value heads declared against sixteen attention heads. mlx-lm's expanded attentions
+# never read the smaller count (deepseek_v2.py:134, youtu_llm.py:43).
+_UNEQUAL_HEADS = {"num_attention_heads": 16, "num_key_value_heads": 4}
+# openbmb/MiniCPM3-4B's config.json.
+_MINICPM3_FIELDS = {
+    "hidden_size": 2560,
+    "num_attention_heads": 40,
+    "num_key_value_heads": 40,
+    "qk_nope_head_dim": 64,
+    "qk_rope_head_dim": 32,
+    "kv_lora_rank": 256,
+}
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v2", "youtu_llm"])
+def test_kv_layout_expanded_cache_has_one_head_per_attention_head(model_type):
+    """Bug: the head count is read from num_key_value_heads (4) instead of
+    num_attention_heads (16)."""
+    assert kv_layout(model_type, {**_V2_FIELDS, **_UNEQUAL_HEADS}.get).n_heads == 16
+
+
+def test_kv_layouts_with_different_head_counts_are_not_equal():
+    """Bug: the head count takes no part in ==, so a comparison with a whole KVLayout passes
+    whatever count the config reader returns."""
+    sixteen = kv_layout("deepseek_v2", {**_V2_FIELDS, **_UNEQUAL_HEADS}.get)
+    assert sixteen != KVLayout(k_dim=192, v_dim=128, modelled=True, n_heads=4)
+
+
+def test_kv_layout_expanded_cache_keeps_its_heads_when_a_width_is_missing():
+    """Bug: the early return for an unreadable width drops the head count, so the memory gate
+    goes back to num_key_value_heads."""
+    fields = {**_V2_FIELDS, **_UNEQUAL_HEADS, "v_head_dim": None}
+    layout = kv_layout("deepseek_v2", fields.get)
+    assert (layout.modelled, layout.n_heads) == (False, 16)
+
+
+@pytest.mark.parametrize("bad", [None, 0, -16, True, "16", 16.0])
+def test_kv_layout_unusable_head_count_is_none(bad):
+    """Bug: the count skips the positive-int check, so 0 or True reaches a byte figure."""
+    fields = {**_V2_FIELDS, "num_attention_heads": bad, "num_key_value_heads": 4}
+    layout = kv_layout("deepseek_v2", fields.get)
+    assert (layout.k_dim, layout.v_dim, layout.n_heads) == (192, 128, None)
+
+
+@pytest.mark.parametrize("model_type", ["llama", "deepseek_v3", "minicpm3", None])
+def test_kv_layout_states_no_head_count_for_other_types(model_type):
+    """Bug: every model gets num_attention_heads, so a grouped-query cache is counted 4x."""
+    assert kv_layout(model_type, {**_LATENT_FIELDS, **_UNEQUAL_HEADS}.get).n_heads is None
+    assert kv_layout(model_type, _UNEQUAL_HEADS.get).n_heads is None
+
+
+def test_kv_gate_layout_minicpm3_widths_and_heads():
+    """Bug: K drops the rope part, V is not hidden // heads, or the heads come from
+    num_key_value_heads. minicpm3.py: K = 64 + 32 = 96, V = 2560 // 40 = 64, 40 heads. The layout
+    stays unmodelled, so handing it to a cost site still gives no cost."""
+    layout = costs.kv_gate_layout("minicpm3", {**_MINICPM3_FIELDS, "num_key_value_heads": 8}.get)
+    assert (layout.k_dim, layout.v_dim, layout.n_heads) == (96, 64, 40)
+    assert layout.modelled is False
+
+
+@pytest.mark.parametrize(
+    "field", ["qk_nope_head_dim", "qk_rope_head_dim", "hidden_size", "num_attention_heads"]
+)
+@pytest.mark.parametrize("bad", [None, 0, -32, True, "32"])
+def test_kv_gate_layout_minicpm3_states_all_or_nothing(field, bad):
+    """Bug: one unreadable field gives a partial layout, or a width of 0."""
+    layout = costs.kv_gate_layout("minicpm3", {**_MINICPM3_FIELDS, field: bad}.get)
+    assert (layout.k_dim, layout.v_dim, layout.n_heads) == (None, None, None)
+
+
+def test_kv_gate_layout_minicpm3_value_width_that_rounds_to_zero_is_unknown():
+    """Bug: hidden // heads is not checked after the division: 39 // 40 = 0 would size V at 0."""
+    layout = costs.kv_gate_layout("minicpm3", {**_MINICPM3_FIELDS, "hidden_size": 39}.get)
+    assert (layout.k_dim, layout.v_dim, layout.n_heads) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("model_type", "expected"),
+    [
+        ("deepseek_v2", (192, 128, 16, True)),
+        ("youtu_llm", (192, 128, 16, True)),
+        ("deepseek_v3", (None, None, None, False)),
+        ("brand_new_mla_model", (None, None, None, False)),
+        (["minicpm3"], (None, None, None, False)),
+    ],
+)
+def test_kv_gate_layout_other_types_are_as_in_kv_layout(model_type, expected):
+    """Bug: the gate's MiniCPM3 rule keys on the fields, so it also sizes a latent cache."""
+    fields = {**_LATENT_FIELDS, **_UNEQUAL_HEADS, "hidden_size": 2048}
+    layout = costs.kv_gate_layout(model_type, fields.get)
+    assert (layout.k_dim, layout.v_dim, layout.n_heads, layout.modelled) == expected

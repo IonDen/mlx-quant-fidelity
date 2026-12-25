@@ -1612,6 +1612,12 @@ def test_compare_kv_control_gate_skip_names_real_remedy(monkeypatch, tmp_path):
     reason = row.excluded_reason or ""
     assert "--control" not in reason
     assert "--chunk-length" in reason
+    # 0.7 GiB = 751,619,276 bytes over 10 * 128,000 * 4 a position: 146 positions. The control
+    # lane's few KB a token do not change that.
+    assert (
+        "The longest --chunk-length that fits is 147 (every stock row is ranked on its "
+        "quantizer-only control lane, which needs its own cache at this window); see docs/"
+    ) in reason
 
 
 def test_compare_kv_non_finite_metric_becomes_failed_row(monkeypatch, tmp_path):

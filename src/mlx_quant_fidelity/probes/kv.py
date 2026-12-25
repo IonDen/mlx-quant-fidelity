@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import functools
 import importlib.metadata
 import types
 from typing import TYPE_CHECKING, cast
@@ -22,7 +23,7 @@ from mlx_quant_fidelity._memory_caps import (
     install_memory_caps,
 )
 from mlx_quant_fidelity.corpora.provenance import scored_provenance
-from mlx_quant_fidelity.costs import KVLayout, kv_layout, v_dim_kwarg
+from mlx_quant_fidelity.costs import KVLayout, kv_gate_layout, kv_layout, v_dim_kwarg
 from mlx_quant_fidelity.errors import (
     CacheNotQuantizableError,
     CompareConfigError,
@@ -58,7 +59,7 @@ from mlx_quant_fidelity.probes.kv_methods import (
 from mlx_quant_fidelity.report import FidelityReport
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from mlx_quant_fidelity.corpora.provenance import Corpus, CorpusProvenance
     from mlx_quant_fidelity.metrics import DepthBucketSummary, ScalarSummary
@@ -66,13 +67,11 @@ if TYPE_CHECKING:
 
 
 # Hard ceiling on chunk_length (kernel-panic safety surface — paired fp32 logits scale with
-# window x vocab, see the memory gate in score_kv_config). Validated 2026-08-09 by the
-# long-window memory spike (docs/measurement-principles.md, scripts/spike_long_window_memory.py):
-# measured peak at chunk_length=4096 on Llama-3.2-1B-4bit (vocab ~128k) was ~13.5 GiB, under the
-# device wired cap. The ceiling is therefore only validated AT THAT VOCABULARY — peak memory
-# scales linearly with vocab, so a 262k-vocab model at 4096 would need roughly twice that. Larger
-# vocabularies are gated dynamically against the installed wired cap (_preflight_logits_budget),
-# not by this constant.
+# window x vocab, see the memory gate in score_kv_config). 4096 is the longest window ever
+# measured: ~13.5 GiB on Llama-3.2-1B-4bit (vocab ~128k), mlx 0.31.2, 32 GB M1 Max, 2026-08-09
+# (docs/measurement-principles.md, scripts/spike_long_window_memory.py). It does not mean that
+# 4096 runs: _preflight_logits_budget gates window x vocab against the installed wired cap, and
+# its estimate now refuses that same run on that machine (longest window there: 2931 tokens).
 MAX_CHUNK_LENGTH = 4096
 
 # Fraction of the installed wired cap the per-chunk paired-logits estimate may occupy before the
@@ -80,14 +79,16 @@ MAX_CHUNK_LENGTH = 4096
 # pool — the estimate covers only the transient logits/log-softmax working set.
 LOGITS_BUDGET_FRACTION = 0.7
 
-# Bytes-per-window multiplier, calibrated against the 2026-08-09 measured long-window spike
-# (docs/measurement-principles.md): the measured peak slope between the 2048 and 4096
-# chunk_length lanes on Llama-3.2-1B-4bit is ~6.6 [positions, vocab] fp32-array-equivalents
-# per window (raw logits + log-softmax temporaries under the lazy graph), rounded up to 7 so
-# the estimate keeps erring high. The slope excludes the model-weight/KV-cache memory
-# intercept, so small models fire the warning slightly early -- the right direction for a
-# safety warning.
-_LOGITS_ARRAYS_PER_WINDOW = 7
+# Bytes-per-window multiplier: how many [positions, vocab] fp32 arrays the pre-flight counts for
+# one chunk. PROVISIONAL: 10 stays above these figures until a real model is measured on 0.32.5.
+# - Small stand-ins less their weights, MLX's buffer cache off: up to 8.5 on mlx 0.32.5 (the KL
+#   graph with nothing freed early: 8.25), 6.5 on 0.31.2. With the real cache limit, active plus
+#   cached memory at the end of a chunk stayed within these figures.
+# - Llama-3.2-1B-4bit on 0.31.2 (docs/measurement-principles.md, 2026-08-09), four results
+#   evaluated together: slope ~6.6 from window 2048 to 4096, KV cache growth included, weights
+#   not. Small stand-ins peak at about 9.3 with that code; with larger arrays the peak is lower and
+#   varies, probably because mlx splits the graph over command buffers and frees some earlier.
+_LOGITS_ARRAYS_PER_WINDOW = 10
 
 # Estimate above which the report carries a memory warning (the band below the hard gate).
 _LOGITS_WARN_BYTES = 4 * 1024**3
@@ -161,6 +162,14 @@ def _paired_logits_bytes(window: int, vocab: int) -> int:
     return _LOGITS_ARRAYS_PER_WINDOW * (window - 1) * int(vocab) * 4
 
 
+def _longest_window(fits: Callable[[int], bool], shortest: int = 2) -> int:
+    """The longest window up to ``MAX_CHUNK_LENGTH`` that ``fits``; 0 when none does.
+
+    Tried one by one from the top, since the bytes need not grow evenly with the window.
+    """
+    return next((w for w in range(MAX_CHUNK_LENGTH, shortest - 1, -1) if fits(w)), 0)
+
+
 def _preflight_logits_budget(
     window: int | None,
     vocab: int | None,
@@ -170,6 +179,8 @@ def _preflight_logits_budget(
     cache_bytes: int = 0,
     resident_bytes: int = 0,
     remedy: str | None = None,
+    extra_at: Callable[..., tuple[int, int, int]] | None = None,
+    shortest: int = 2,
 ) -> str | None:
     """Refuse windows whose paired-logits + method/control working-set estimate exceeds the cap.
 
@@ -187,9 +198,12 @@ def _preflight_logits_budget(
     ``resident_bytes`` (the model's parameter bytes) is checked first and on its own (weights
     alone must fit in the device working set less ``RESIDENT_HEADROOM_BYTES``, whatever the
     window or vocab), then together with the estimate and ``cache_bytes`` (the KV caches the run
-    holds). ``cache_bytes`` counts ONLY in that working-set rule: the 70%-of-wired logits budget
-    is calibrated on measured total peaks that already held the caches, so adding them there
-    would count them twice.
+    holds). ``cache_bytes`` counts ONLY in that working-set rule, in full: the 70%-of-wired budget
+    limits the logits working set, not everything the run holds.
+
+    A refusal that depends on the window names the longest one, from ``shortest`` up, that passes
+    both rules. ``extra_at(window=w)`` gives the three byte figures at another window; without it
+    they are taken as fixed. ``remedy`` is a note that replaces the ``--control`` hint.
 
     Skipped (warning path only) when the device reports no working-set size, since there is
     no cap to measure against.
@@ -205,10 +219,16 @@ def _preflight_logits_budget(
             "headroom): this model does not fit this device; see docs/measurement-principles.md."
         )
     if window is not None and window > UNKNOWN_VOCAB_MAX_WINDOW and not vocab:
+        advice = f"; use --chunk-length {UNKNOWN_VOCAB_MAX_WINDOW} or smaller."
+        if shortest > UNKNOWN_VOCAB_MAX_WINDOW:
+            advice = (
+                f", and this --quantize-start needs at least {shortest} tokens. No window it "
+                "allows can be checked: a smaller --quantize-start is needed "
+                f"({UNKNOWN_VOCAB_MAX_WINDOW - 2} or less)."
+            )
         raise LogitsBudgetError(
             f"chunk_length={window}: vocab_size is not derivable for this architecture, so a "
-            f"window above {UNKNOWN_VOCAB_MAX_WINDOW} cannot be gated; use --chunk-length "
-            f"{UNKNOWN_VOCAB_MAX_WINDOW} or smaller."
+            f"window above {UNKNOWN_VOCAB_MAX_WINDOW} cannot be gated{advice}"
         )
     if not vocab or not window:
         return (
@@ -217,30 +237,53 @@ def _preflight_logits_budget(
             "not be gated against the installed wired cap. Prefer a smaller --chunk-length "
             "on an unfamiliar architecture."
         )
-    est = _paired_logits_bytes(window, vocab) + method_ws_bytes + control_bytes
-    if remedy is None:
-        remedy = "Lower --chunk-length (halving it roughly halves the estimate)"
-        if control_bytes > 0:
-            remedy += " or drop --control"
-    if max_ws and resident_bytes + est + cache_bytes > max_ws - RESIDENT_HEADROOM_BYTES:
+    wired_gb, _ = compute_safe_caps_gb()
+    gate = int(LOGITS_BUDGET_FRACTION * wired_gb * 1024**3)
+
+    def verdict(w: int, method_ws: int, control: int, caches: int) -> tuple[int, str | None]:
+        """The estimate at window ``w`` and the rule that refuses it, if any."""
+        est = _paired_logits_bytes(w, vocab) + method_ws + control
+        if max_ws and resident_bytes + est + caches > max_ws - RESIDENT_HEADROOM_BYTES:
+            return est, "working set"
+        return est, "budget" if wired_gb and est > gate else None
+
+    def fits(w: int, *, keep_control: bool = True) -> bool:
+        try:
+            method_ws, control, caches = extra_at(window=w) if extra_at else fixed
+        except Exception:
+            return False  # a run at a window the method cannot size would fail too
+        return verdict(w, method_ws, control if keep_control else 0, caches)[1] is None
+
+    fixed = (method_ws_bytes, control_bytes, cache_bytes)
+    est, refused_by = verdict(window, *fixed)
+    if refused_by:
+        longest = _longest_window(fits, shortest)
+        advice = "No --chunk-length fits this run on this machine"
+        if longest:
+            advice = f"The longest --chunk-length that fits is {longest}"
+        if remedy is not None:
+            advice += f" ({remedy})"
+        elif control_bytes > 0:
+            bare = _longest_window(functools.partial(fits, keep_control=False), shortest)
+            if bare > longest:
+                hint = f", or {bare} if you" if longest else " unless you"
+                advice += f"{hint} drop --control"
+    if refused_by == "working set":
         raise LogitsBudgetError(
             f"chunk_length={window} at vocab_size={int(vocab)}: model weights "
             f"{resident_bytes / 1024**3:.1f} GiB + per-chunk working set "
             f"{(est + cache_bytes) / 1024**3:.1f} GiB exceed the {(max_ws - RESIDENT_HEADROOM_BYTES) / 1024**3:.1f}"
             f" GiB limit (device working set {max_ws / 1024**3:.1f} GiB less "
-            f"{RESIDENT_HEADROOM_BYTES / 1024**3:.0f} GiB headroom). {remedy}; "
+            f"{RESIDENT_HEADROOM_BYTES / 1024**3:.0f} GiB headroom). {advice}; "
             "see docs/measurement-principles.md."
         )
-    wired_gb, _ = compute_safe_caps_gb()
-    if wired_gb:
-        gate = int(LOGITS_BUDGET_FRACTION * wired_gb * 1024**3)
-        if est > gate:
-            raise LogitsBudgetError(
-                f"chunk_length={window} at vocab_size={int(vocab)}: paired fp32 logits peak ≈ "
-                f"{est / 1024**3:.1f} GiB per chunk, above the {gate / 1024**3:.1f} GiB "
-                f"pre-flight budget ({LOGITS_BUDGET_FRACTION:.0%} of the {wired_gb} GiB "
-                f"installed wired cap). {remedy}; see docs/measurement-principles.md."
-            )
+    if refused_by == "budget":
+        raise LogitsBudgetError(
+            f"chunk_length={window} at vocab_size={int(vocab)}: paired fp32 logits peak ≈ "
+            f"{est / 1024**3:.1f} GiB per chunk, above the {gate / 1024**3:.1f} GiB "
+            f"pre-flight budget ({LOGITS_BUDGET_FRACTION:.0%} of the {wired_gb} GiB "
+            f"installed wired cap). {advice}; see docs/measurement-principles.md."
+        )
     if est > _LOGITS_WARN_BYTES:
         return (
             f"chunk_length={window}: paired fp32 logits peak ≈ {est / 1024**3:.1f} GiB per "
@@ -298,6 +341,20 @@ def _kv_layout(model: object) -> KVLayout:
     return kv_layout(getattr(args, "model_type", None), lambda name: _model_arg(args, name))
 
 
+def _kv_gate_layout(args: object) -> KVLayout:
+    """The layout the memory gate sizes (see :func:`~mlx_quant_fidelity.costs.kv_gate_layout`)."""
+    return kv_gate_layout(getattr(args, "model_type", None), lambda name: _model_arg(args, name))
+
+
+def _kv_heads(args: object, layout: KVLayout) -> object:
+    """The heads the cache is split over: the layout's own count, else the config's KV heads."""
+    return (
+        layout.n_heads
+        or _model_arg(args, "num_key_value_heads")
+        or _model_arg(args, "num_attention_heads")
+    )
+
+
 def _preload_model_args(config: Mapping[str, object]) -> object | None:
     """The ``ModelArgs`` mlx-lm's ``load_model`` will build from ``config``; None if unsure.
 
@@ -352,13 +409,12 @@ def _score_chunk(
     """One teacher-forced chunk: forward twice on identical tokens, reduce to per-position scalars.
 
     Returns (kl[positions-1], flips[positions-1], ref_nll[positions-1], quant_nll[positions-1]).
-    The caller must mx.eval the returns and let the vocab-wide logits leave scope before the
-    next chunk; this function holds no logits beyond its own frame.
+    The returns are already evaluated; this function holds no logits beyond its own frame.
     """
     inp = ids[None, :-1]
     targets = ids[1:]
-    ref_logits = model(inp, cache=ref_cache)[0].astype(mx.float32)  # type: ignore[operator]
-    quant_logits = model(inp, cache=quant_cache)[0].astype(mx.float32)  # type: ignore[operator]
+    ref_logits = model(inp, cache=ref_cache).squeeze(0).astype(mx.float32)  # type: ignore[operator]
+    quant_logits = model(inp, cache=quant_cache).squeeze(0).astype(mx.float32)  # type: ignore[operator]
     return _reduce_pair(ref_logits, quant_logits, targets)
 
 
@@ -369,7 +425,7 @@ def _score_chunk_control(
     control_cache: list[object],
 ) -> tuple[mx.array, mx.array]:
     """Third forward against already-computed reference logits; KL + flips only."""
-    control_logits = model(ids[None, :-1], cache=control_cache)[0].astype(mx.float32)  # type: ignore[operator]
+    control_logits = model(ids[None, :-1], cache=control_cache).squeeze(0).astype(mx.float32)  # type: ignore[operator]
     return kl_divergence(ref_logits, control_logits), top_token_flips(ref_logits, control_logits)
 
 
@@ -428,7 +484,7 @@ def _score_chunk_deployment(
     """
     n = quantize_start
     targets = ids[1:]
-    ref_logits = model(ids[None, :-1], cache=ref_cache)[0].astype(mx.float32)  # type: ignore[operator]
+    ref_logits = model(ids[None, :-1], cache=ref_cache).squeeze(0).astype(mx.float32)  # type: ignore[operator]
     mx.eval(ref_logits)
     # Segment 1: prefix [0:n) through the full-precision quant_cache (identical to ref there).
     # Only the cache state is needed; collapse the seg-1 graph before the boundary.
@@ -440,17 +496,18 @@ def _score_chunk_deployment(
     control_caches = control_method.convert_prefix(quant_cache) if control_method else None
     quant_cache[:] = method.convert_prefix(quant_cache)  # in place: the caller's list sees it
     # Segment 2: [n:L-1) through the now-quantized cache. NOTE ids[n:-1], not ids[n:].
-    seg2 = model(ids[None, n:-1], cache=quant_cache)[0].astype(mx.float32)  # type: ignore[operator]
+    seg2 = model(ids[None, n:-1], cache=quant_cache).squeeze(0).astype(mx.float32)  # type: ignore[operator]
     kl, flip, ref_nll, quant_nll = _reduce_pair(ref_logits[n:], seg2, targets[n:])
     mx.eval(kl, flip, ref_nll, quant_nll)
     del seg2  # free the bundled seg-2 logits before the control forward (two-tensor peak, spec §5)
     control_kl: mx.array | None = None
     control_flip: mx.array | None = None
     if control_caches is not None:
-        control_logits = model(ids[None, n:-1], cache=control_caches)[0].astype(mx.float32)  # type: ignore[operator]
+        control_logits = model(ids[None, n:-1], cache=control_caches).squeeze(0).astype(mx.float32)  # type: ignore[operator]
         control_kl = kl_divergence(ref_logits[n:], control_logits)
         control_flip = top_token_flips(ref_logits[n:], control_logits)
         mx.eval(control_kl, control_flip)
+        mx.synchronize()  # as in _reduce_pair: the next chunk starts with these buffers released
     return kl, flip, ref_nll, quant_nll, control_kl, control_flip
 
 
@@ -482,10 +539,11 @@ def _gate_extra_bytes(
     rather than guessing.
 
     ``head_dim`` is the cached key width and ``v_dim`` the value width; ``v_dim=None`` means
-    V = K, and only a known ``v_dim`` is passed on to the methods.
+    V = K, and only a known ``v_dim`` is passed on to the methods. The head count is read from
+    ``args`` here (see :func:`_kv_heads`).
     """
     n_layers = _model_arg(args, "num_hidden_layers")
-    n_kv = _model_arg(args, "num_key_value_heads") or _model_arg(args, "num_attention_heads")
+    n_kv = _kv_heads(args, _kv_gate_layout(args))
     if not (
         isinstance(window, int)
         and isinstance(n_layers, int)
@@ -687,14 +745,15 @@ def _score_chunk_stress_control(
     release ref logits. Returns (kl, flips, ref_nll, quant_nll, control_kl, control_flips).
     """
     inp, targets = ids[None, :-1], ids[1:]
-    ref_logits = model(inp, cache=ref_cache)[0].astype(mx.float32)  # type: ignore[operator]
-    quant_logits = model(inp, cache=quant_cache)[0].astype(mx.float32)  # type: ignore[operator]
+    ref_logits = model(inp, cache=ref_cache).squeeze(0).astype(mx.float32)  # type: ignore[operator]
+    quant_logits = model(inp, cache=quant_cache).squeeze(0).astype(mx.float32)  # type: ignore[operator]
     kl, flip, ref_nll, quant_nll = _reduce_pair(ref_logits, quant_logits, targets)
     mx.eval(kl, flip, ref_nll, quant_nll)
     del quant_logits  # bundled logits out of scope before the third forward
     control_cache = control_m.make_cache(n_layers=n_layers)
     kl_c, flip_c = _score_chunk_control(model, ids, ref_logits, control_cache)
     mx.eval(kl_c, flip_c)
+    mx.synchronize()  # as in _reduce_pair: the next chunk starts with these buffers released
     del control_cache, ref_logits
     return kl, flip, ref_nll, quant_nll, kl_c, flip_c
 
@@ -798,8 +857,8 @@ def score_kv_config(
 
     ``progress`` receives ``chunk i/n`` lines about every tenth chunk (silent when ``None``).
 
-    ``gate_remedy`` overrides the remedy text of a memory-gate refusal for callers whose
-    command lacks the default's flags.
+    ``gate_remedy`` is a note a memory-gate refusal puts after the length it names, in place of
+    the ``--control`` hint, for callers whose command lacks that flag.
 
     ``control=True`` runs a third, quantizer-only forward per chunk (via
     ``method.control_method()``) so the report can separate quantizer error from
@@ -843,15 +902,18 @@ def score_kv_config(
         probe_warnings.append(
             "model weight size unknown; the weights were not counted in the memory gate."
         )
-    method_ws_bytes, control_bytes, cache_bytes = _gate_extra_bytes(
+    # The gate may know widths that `layout` leaves out (MiniCPM3); they are used for memory only.
+    gate_layout = _kv_gate_layout(args)
+    extra_at = functools.partial(
+        _gate_extra_bytes,
         method,
         control_m,
-        window=window,
         args=args,
-        head_dim=head_dim,
+        head_dim=head_dim if gate_layout.k_dim is None else gate_layout.k_dim,
         quantize_start=quantize_start,
-        v_dim=layout.v_dim,
+        v_dim=gate_layout.v_dim,
     )
+    method_ws_bytes, control_bytes, cache_bytes = extra_at(window=window)
     budget_warning = _preflight_logits_budget(
         window,
         gate_vocab if isinstance(gate_vocab, int) else None,
@@ -860,6 +922,8 @@ def score_kv_config(
         cache_bytes=cache_bytes,
         resident_bytes=resident,
         remedy=gate_remedy,
+        extra_at=extra_at,
+        shortest=quantize_start + 2,  # one scored position past the prefix
     )
     if budget_warning is not None:
         probe_warnings.append(budget_warning)
@@ -1007,7 +1071,7 @@ def score_kv_config(
                 "(drift-by-depth requires a fixed-window corpus)."
             )
 
-    n_kv = _model_arg(args, "num_key_value_heads") or _model_arg(args, "num_attention_heads")
+    n_kv = _kv_heads(args, layout)
     # Skip this sanity check for a partial report: the analytic figure assumes every layer is
     # quantized, while measured_bpt is the real mixed cache (a few packed layers + many
     # full-precision ones), so the two never match and the dtype attribution would be wrong.

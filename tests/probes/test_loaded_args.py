@@ -37,7 +37,7 @@ def test_youtu_llm_keeps_its_args_as_config(tmp_path):
 def test_kv_layout_reads_youtu_llm_geometry(tmp_path):
     # bug caught: the reader looking only at `model.args`, so youtu_llm's MLA widths are unseen
     model = _load_lazily(tmp_path, YOUTU_LLM)
-    assert kv_mod._kv_layout(model) == KVLayout(k_dim=192, v_dim=128, modelled=True)
+    assert kv_mod._kv_layout(model) == KVLayout(k_dim=192, v_dim=128, modelled=True, n_heads=16)
 
 
 def test_kv_head_dim_on_youtu_llm_is_the_key_width(tmp_path):
