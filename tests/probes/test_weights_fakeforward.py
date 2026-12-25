@@ -1,9 +1,11 @@
 """Offline fake-forward tests for the weight-quant probe (no real model load)."""
 
+import decimal
 import json
 import math
 
 import mlx.core as mx
+import numpy as np
 import pytest
 
 # Bound here, at collection, so these tests can run the real one: a fixture replaces the
@@ -1324,3 +1326,96 @@ def test_preflight_blames_no_model_size_without_a_vocabulary():
             quant_bytes=8_652_119_488, reference_bytes=16 * 10**9, logits_bytes=1_000_001
         )
     assert str(refusal.value).endswith("(26.8 GB); use smaller models or a larger machine.")
+
+
+def _declared(declared, *lengths):
+    """A corpus of chunks of those lengths whose provenance declares ``declared``."""
+    chunks = tuple(mx.arange(length) % 3 for length in lengths)
+    prov = CorpusProvenance(
+        "x", "test", "org/m", declared, declared, "none", "keep", "raw", sum(lengths)
+    )
+    return Corpus(chunks=chunks, provenance=prov)
+
+
+def test_weight_probe_refuses_a_chunk_longer_than_declared(monkeypatch):
+    """Bug: the memory check counts the declared 4 tokens and the run scores chunks of 6."""
+    calls: list[str] = []
+    _patch_loads(monkeypatch, 0, 1, calls=calls)
+    with pytest.raises(CorpusError) as refusal:
+        measure_weight_fidelity("quant", "ref", corpus=_declared(4, 4, 6, 5))
+    assert str(refusal.value) == (
+        "the longest corpus chunk to score has 6 tokens, but corpus.provenance.chunk_length "
+        "declares 4. The memory check counts the declared length: declare 6, or pass shorter "
+        "chunks."
+    )
+    assert calls == []  # no caps, no load, so no model that could run a forward
+
+
+def test_weight_probe_checks_the_declared_length_before_the_memory(monkeypatch):
+    """Bug: the refusal comes after the memory check. Two models of 20 GB are over it as well."""
+    calls: list[str] = []
+    _patch_loads(monkeypatch, 0, 1, calls=calls, sizes=20 * 10**9)
+    with pytest.raises(CorpusError, match=r"has 5 tokens, but .* declares 4\."):
+        measure_weight_fidelity("quant", "ref", corpus=_declared(4, 5))
+    assert calls == []
+
+
+def test_weight_probe_checks_the_declared_length_before_any_fetch(monkeypatch):
+    """Bug: both configs are fetched before the corpus is refused."""
+    from mlx_quant_fidelity.probes import weights as w
+
+    def _fetch(*_args, **_kwargs):
+        raise RuntimeError("past the corpus checks")
+
+    monkeypatch.setattr(w, "preload_check", _fetch)
+    with pytest.raises(CorpusError, match=r"has 5 tokens, but .* declares 4\."):
+        measure_weight_fidelity("quant", "ref", corpus=_declared(4, 4, 5), max_chunks=2)
+    with pytest.raises(RuntimeError, match="past the corpus checks"):
+        measure_weight_fidelity("quant", "ref", corpus=_declared(4, 4, 5), max_chunks=1)
+
+
+@pytest.mark.parametrize(
+    ("declared", "advice"),
+    [
+        (None, "declare the length of the longest chunk to score"),
+        (decimal.Decimal("NaN"), "declare a whole number"),
+    ],
+)
+def test_weight_probe_refuses_an_unusable_length_before_any_fetch(monkeypatch, declared, advice):
+    """Bug: a missing length is found only after both configs are fetched, as a TypeError, and a
+    NaN raises InvalidOperation."""
+    from mlx_quant_fidelity.probes import weights as w
+
+    def _fetch(*_args, **_kwargs):
+        raise RuntimeError("past the corpus checks")
+
+    monkeypatch.setattr(w, "preload_check", _fetch)
+    with pytest.raises(CorpusError, match=advice):
+        measure_weight_fidelity("quant", "ref", corpus=_declared(declared, 5))
+
+
+def test_weight_preflight_counts_a_numpy_length_without_overflow(monkeypatch):
+    """Bug: 10 * 4095 * 128,256 * 4 = 21,008,332,800 bytes wrap round to a negative int32, and
+    the pair is let past. Without them 8 GB of models fit."""
+    message = _weight_refusal(monkeypatch, np.int32(4096), reference=6 * 10**9, quant=2 * 10**9)
+    assert message is not None
+    assert "per-chunk logits working set (21.0 GB)" in message
+
+
+@pytest.mark.parametrize(
+    ("corpus", "max_chunks", "scored"),
+    [
+        pytest.param(_declared(4, 4, 4), None, 2, id="exactly-the-declared-length"),
+        pytest.param(_declared(4, 4, 3), None, 2, id="shorter-last-chunk"),
+        pytest.param(_declared(4, 4, 5), 1, 1, id="longer-chunk-left-out"),
+    ],
+)
+def test_weight_probe_accepts_chunks_up_to_the_declared_length(
+    monkeypatch, corpus, max_chunks, scored
+):
+    """Bug: the comparison is off by one, asks for equal lengths, or reads chunks that
+    max_chunks leaves out."""
+    calls: list[str] = []
+    _patch_loads(monkeypatch, 0, 1, calls=calls)
+    report = measure_weight_fidelity("quant", "ref", corpus=corpus, max_chunks=max_chunks)
+    assert report.n_chunks == scored

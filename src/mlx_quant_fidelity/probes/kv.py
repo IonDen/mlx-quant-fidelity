@@ -7,6 +7,7 @@ import copy
 import dataclasses
 import functools
 import importlib.metadata
+import operator
 import types
 from typing import TYPE_CHECKING, cast
 
@@ -435,6 +436,53 @@ def _require_teacher_forced_positions(chunks: Sequence[mx.array]) -> None:
         raise CorpusError(
             "every corpus chunk must have at least 2 tokens (one teacher-forced position)."
         )
+
+
+def _declared_length(corpus: Corpus) -> int | None:
+    """The tokens a chunk the corpus declares, as a plain ``int``; None when it is missing.
+
+    A NumPy number would carry its own rounding and overflow into the memory estimate.
+    """
+    declared = getattr(corpus.provenance, "chunk_length", None)
+    if declared is None:
+        return None
+    try:
+        return operator.index(declared)
+    except TypeError:
+        raise CorpusError(
+            f"corpus.provenance.chunk_length is {declared!r}, not an integer: declare a whole "
+            "number of tokens."
+        ) from None
+
+
+def _known_length(corpus: Corpus) -> int:
+    """The declared length for a run that must know it: a missing one is refused."""
+    declared = _declared_length(corpus)
+    if declared is None:
+        raise CorpusError(
+            "corpus.provenance.chunk_length is missing, and the memory check counts it: declare "
+            f"the length of the longest chunk to score (at most {MAX_CHUNK_LENGTH} tokens)."
+        )
+    return declared
+
+
+def _require_declared_length(corpus: Corpus, max_chunks: int | None) -> int | None:
+    """The declared length; refuses a corpus with a longer chunk to score.
+
+    The memory check counts the declared length. A missing one is not compared.
+    """
+    declared = _declared_length(corpus)
+    found = max((c.shape[0] for c in corpus.chunks[:max_chunks]), default=0)
+    if declared is not None and found > declared:
+        advice = f"declare {found}, or pass shorter chunks."
+        if found > MAX_CHUNK_LENGTH:
+            advice = f"pass chunks of at most {MAX_CHUNK_LENGTH} tokens and declare their length."
+        raise CorpusError(
+            f"the longest corpus chunk to score has {found} tokens, but "
+            f"corpus.provenance.chunk_length declares {declared}. The memory check counts the "
+            f"declared length: {advice}"
+        )
+    return declared
 
 
 def _resolve_method(
@@ -887,10 +935,10 @@ def score_kv_config(
             **v_dim_kwarg(layout.v_dim, head_dim if layout.modelled else None),
         )
     )
-    window = getattr(corpus.provenance, "chunk_length", None)
     _require_teacher_forced_positions(
         corpus.chunks[:max_chunks] if max_chunks is not None else corpus.chunks
     )
+    window = _require_declared_length(corpus, max_chunks)
     # Gate geometry comes from the ModelArgs that _loaded_args returns and is computed BEFORE any
     # cache construction (the gate's whole point is running before cache/model allocations — see
     # make_prompt_cache below, which this precedes). Each of method_ws_bytes/control_bytes
@@ -1201,7 +1249,8 @@ def measure_kv_fidelity(
         CacheNotQuantizableError: If the model's KV cache does not support quantization.
         ExactZeroError: If KLD and flip rate are exactly 0 (quantization did not engage).
         CorpusError: If chunk_length is out of range, or is set together with a caller-provided
-            corpus, or a caller-provided corpus's own chunk_length exceeds MAX_CHUNK_LENGTH, or
+            corpus, or a caller-provided corpus's own chunk_length is missing, is not an integer,
+            exceeds MAX_CHUNK_LENGTH or is shorter than a chunk to score, or
             the corpus/max_chunks combination yields no chunks.
         LogitsBudgetError: If the window x vocabulary paired-logits estimate (plus the scored
             method's and, when ``--control`` is on, the control cache's working-set bytes)
@@ -1222,27 +1271,27 @@ def measure_kv_fidelity(
             "fp32 logits per chunk and risk a kernel panic — raising it requires re-validating "
             "peak memory; see docs/measurement-principles.md)."
         )
-    if corpus is not None and corpus.provenance.chunk_length > MAX_CHUNK_LENGTH:
+    window = _known_length(corpus) if corpus is not None else chunk_length
+    if window > MAX_CHUNK_LENGTH:
         raise CorpusError(
-            f"corpus.provenance.chunk_length={corpus.provenance.chunk_length} exceeds "
+            f"corpus.provenance.chunk_length={window} exceeds "
             f"MAX_CHUNK_LENGTH={MAX_CHUNK_LENGTH} (a hard safety ceiling — larger windows hold "
             "larger paired fp32 logits per chunk and risk a kernel panic — raising it requires "
             "re-validating peak memory; see docs/measurement-principles.md)."
         )
-    if quantize_start != 0:
-        window = corpus.provenance.chunk_length if corpus is not None else chunk_length
-        if not (1 <= quantize_start <= window - 2):
-            raise QuantizeStartError(
-                f"quantize_start={quantize_start} must be in [1, {window - 2}] "
-                f"(0 = stress mode; N computes the first N of {window} positions "
-                "before conversion)."
-            )
+    if quantize_start != 0 and not (1 <= quantize_start <= window - 2):
+        raise QuantizeStartError(
+            f"quantize_start={quantize_start} must be in [1, {window - 2}] "
+            f"(0 = stress mode; N computes the first N of {window} positions "
+            "before conversion)."
+        )
     if max_chunks is not None and max_chunks < 1:
         raise CorpusError(f"max_chunks must be >= 1 (got {max_chunks}).")
     if corpus is not None and len(corpus.chunks) == 0:
         raise CorpusError("the provided corpus has no chunks; at least one is required.")
     if corpus is not None:
         _require_teacher_forced_positions(corpus.chunks)
+        _require_declared_length(corpus, max_chunks)
     # Model-free method checks (bit widths, installed runtime) need no network: refuse here,
     # before the pre-load config fetch and long before the model download.
     method = _resolve_method(method, kv_bits, kv_group_size)

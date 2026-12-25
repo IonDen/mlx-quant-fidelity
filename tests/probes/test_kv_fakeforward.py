@@ -1,10 +1,12 @@
 """Offline fake-forward tests for the KV-quant probe (no real model load)."""
 
 import dataclasses
+import decimal
 import json
 import math
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from mlx_lm.models.cache import KVCache
 from tests.factories import make_fid_report
@@ -16,7 +18,7 @@ from tests.probes.fake_kv_method import (
 )
 from tests.probes.fake_turboquant import install_fake_port
 
-from mlx_quant_fidelity.corpora.provenance import Corpus, CorpusProvenance
+from mlx_quant_fidelity.corpora.provenance import Corpus, CorpusProvenance, scored_provenance
 from mlx_quant_fidelity.costs import KVLayout
 from mlx_quant_fidelity.errors import (
     CacheNotQuantizableError,
@@ -42,6 +44,7 @@ from mlx_quant_fidelity.probes.kv_methods import (
     TurboQuantKVMethod,
     TurboQuantVOnlyKVMethod,
 )
+from mlx_quant_fidelity.report import render_json
 from mlx_quant_fidelity.runners import compare as cmp
 from mlx_quant_fidelity.runners._identity import kv_run_identity
 
@@ -3065,3 +3068,224 @@ def test_stock_report_on_real_caches_has_no_false_bytes_note(chunk_length):
     )
     assert [w for w in report.warnings if "differs from the analytic" in w] == []
     assert report.measured_kv_bytes_per_token == 288
+
+
+# ---------------------------------------------------------------------------
+# a corpus whose declared length is shorter than its chunks
+# ---------------------------------------------------------------------------
+
+
+class _CountingModel(_FakeDivergentModel):
+    """Counts its forwards."""
+
+    forwards = 0
+
+    def __call__(self, inp, cache=None):
+        self.forwards += 1
+        return super().__call__(inp, cache=cache)
+
+
+def _declared(declared, *lengths):
+    """A corpus of chunks of those lengths whose provenance declares ``declared``."""
+    chunks = tuple(mx.arange(length) % 3 for length in lengths)
+    prov = CorpusProvenance(
+        "x", "test", "org/m", declared, declared, "none", "keep", "raw", sum(lengths)
+    )
+    return Corpus(chunks=chunks, provenance=prov)
+
+
+def test_kv_refuses_a_chunk_longer_than_declared(monkeypatch):
+    """Bug: the memory check counts the declared 4 tokens and the run scores chunks of 6."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    model = _CountingModel()
+    with pytest.raises(CorpusError) as refusal:
+        score_kv_config(model, _declared(4, 4, 6, 5), model_id="org/m")
+    assert str(refusal.value) == (
+        "the longest corpus chunk to score has 6 tokens, but corpus.provenance.chunk_length "
+        "declares 4. The memory check counts the declared length: declare 6, or pass shorter "
+        "chunks."
+    )
+    assert model.forwards == 0
+
+
+def test_kv_checks_the_declared_length_before_the_memory(monkeypatch):
+    """Bug: the refusal comes after the memory check, which advises on a window that is wrong.
+    At a vocabulary of 128,256 the declared 4096 tokens are over the budget as well."""
+    _pin_caps(monkeypatch)
+    model = _CountingModel()
+    model.args.vocab_size = 128_256
+    with pytest.raises(CorpusError) as refusal:
+        score_kv_config(model, _declared(4096, 4097), model_id="org/m")
+    assert refusal.type is CorpusError  # the memory check raises a subclass
+    assert model.forwards == 0
+
+
+@pytest.mark.parametrize("declared", [0, np.int64(4)])
+def test_kv_compares_every_declared_integer(monkeypatch, declared):
+    """Bug: a zero or a numpy length is taken for no declaration, and the run goes on."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    with pytest.raises(CorpusError, match="longest corpus chunk to score has 5 tokens"):
+        score_kv_config(_FakeDivergentModel(), _declared(declared, 5), model_id="org/m")
+
+
+@pytest.mark.parametrize(
+    ("declared", "found"),
+    [
+        (4.0, 5),
+        (float("nan"), 5),
+        (decimal.Decimal(4), 5),
+        (decimal.Decimal("NaN"), 5),
+        ("4", 5),
+        (np.float16(2048), 2049),  # 2049 rounds to 2048 at half precision and compares equal
+    ],
+)
+def test_kv_refuses_a_declared_length_that_is_no_integer(monkeypatch, declared, found):
+    """Bug: the length is compared in its own type, so a longer chunk passes or the comparison
+    itself fails."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    with pytest.raises(CorpusError, match="declare a whole number") as refusal:
+        score_kv_config(_FakeDivergentModel(), _declared(declared, found), model_id="org/m")
+    assert repr(declared) in str(refusal.value)
+
+
+def test_kv_budget_counts_a_numpy_length_without_overflow(monkeypatch):
+    """Bug: 10 * 4095 * 128,256 * 4 = 21,008,332,800 bytes wrap round to a negative int32, and
+    the window passes the 14 GiB budget."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    model = _CountingModel()
+    model.args.vocab_size = 128_256
+    with pytest.raises(kvmod.LogitsBudgetError, match=r"19\.6 GiB per chunk"):
+        score_kv_config(model, _declared(np.int32(4096), 4), model_id="org/m")
+    assert model.forwards == 0
+
+
+@pytest.mark.parametrize("declared", [4096, np.int64(4096)])
+def test_kv_counts_the_same_cache_bytes_for_a_numpy_length(monkeypatch, declared):
+    """Bug: a numpy length counts no KV cache. The logits, 10 * 4095 * 32,000 * 4 =
+    5,241,600,000 bytes, fit the 8 GiB limit alone. With the fp16 cache, 2 * 40 * 40 * 128 * 2 *
+    4096 = 3,355,443,200, and the 4-bit one, 2 * 40 * 40 * 72 * 4096 = 943,718,400, they are
+    8.9 GiB."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    _pin_device(monkeypatch, max_ws_gib=10)
+    model = _FakeDivergentModel(head_dim=128)
+    model.args.vocab_size = 32_000
+    model.args.num_hidden_layers = model.args.num_key_value_heads = 40
+    with pytest.raises(kvmod.LogitsBudgetError, match=r"per-chunk working set 8\.9 GiB"):
+        score_kv_config(model, _declared(declared, 4), model_id="org/m")
+
+
+@pytest.mark.parametrize(
+    ("found", "advice"),
+    [
+        (4095, "declare 4095, or pass shorter chunks."),
+        (4096, "declare 4096, or pass shorter chunks."),
+        (4097, "pass chunks of at most 4096 tokens and declare their length."),
+    ],
+)
+def test_kv_advises_no_length_above_the_ceiling(found, advice):
+    """Bug: the text says to declare 4097 tokens, which the next run refuses."""
+    model = _CountingModel()
+    with pytest.raises(CorpusError) as refusal:
+        score_kv_config(model, _declared(4, found), model_id="org/m")
+    assert str(refusal.value) == (
+        f"the longest corpus chunk to score has {found} tokens, but "
+        "corpus.provenance.chunk_length declares 4. The memory check counts the declared "
+        f"length: {advice}"
+    )
+    assert model.forwards == 0
+
+
+def test_measure_kv_refuses_a_chunk_longer_than_declared_before_any_fetch(monkeypatch):
+    """Bug: the model is downloaded and loaded before the corpus is refused."""
+    reached: list[str] = []
+
+    def _fetch(*_args, **_kwargs):
+        reached.append("fetch")
+        raise RuntimeError("past the corpus checks")
+
+    monkeypatch.setattr(kvmod, "preload_check", _fetch)
+    with pytest.raises(CorpusError, match=r"has 5 tokens, but .* declares 4\."):
+        measure_kv_fidelity("org/m", corpus=_declared(4, 4, 5), max_chunks=2)
+    assert reached == []
+    with pytest.raises(RuntimeError, match="past the corpus checks"):
+        measure_kv_fidelity("org/m", corpus=_declared(4, 4, 5), max_chunks=1)
+
+
+@pytest.mark.parametrize(
+    ("declared", "advice"),
+    [
+        (None, "declare the length of the longest chunk to score"),
+        (decimal.Decimal("NaN"), "declare a whole number"),
+    ],
+)
+def test_measure_kv_refuses_an_unusable_length_before_any_fetch(monkeypatch, declared, advice):
+    """Bug: the length is compared with the ceiling first, and the caller gets the TypeError or
+    InvalidOperation of that comparison."""
+
+    def _fetch(*_args, **_kwargs):
+        raise RuntimeError("past the corpus checks")
+
+    monkeypatch.setattr(kvmod, "preload_check", _fetch)
+    with pytest.raises(CorpusError, match=advice):
+        measure_kv_fidelity("org/m", corpus=_declared(declared, 5))
+
+
+@pytest.mark.parametrize(
+    ("corpus", "max_chunks", "scored"),
+    [
+        pytest.param(_declared(4, 4, 4), None, 2, id="exactly-the-declared-length"),
+        pytest.param(_declared(4, 4, 3), None, 2, id="shorter-last-chunk"),
+        pytest.param(_declared(4, 4, 5), 1, 1, id="longer-chunk-left-out"),
+    ],
+)
+def test_kv_accepts_chunks_up_to_the_declared_length(monkeypatch, corpus, max_chunks, scored):
+    """Bug: the comparison is off by one, asks for equal lengths, or reads chunks that
+    max_chunks leaves out."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    report = score_kv_config(_FakeDivergentModel(), corpus, model_id="org/m", max_chunks=max_chunks)
+    assert report.n_chunks == scored
+
+
+def test_kv_runs_a_corpus_without_a_declared_length(monkeypatch):
+    """Bug: a missing length is compared with the chunks and raises, where the run used to go on
+    with a warning that the memory was not checked."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    report = score_kv_config(_FakeDivergentModel(), _declared(None, 5), model_id="org/m")
+    assert any("UNCHECKED" in w for w in report.warnings)
+
+
+@pytest.mark.parametrize(
+    ("max_chunks", "n_tokens"),
+    [pytest.param(None, 8, id="unsliced"), pytest.param(1, 4, id="sliced")],
+)
+def test_kv_report_of_a_numpy_length_renders_as_json(monkeypatch, max_chunks, n_tokens):
+    """Bug: the report carries a declared np.int64 on, and json cannot write it."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    corpus = _declared(np.int64(4), 4, 4)
+    report = score_kv_config(_FakeDivergentModel(), corpus, model_id="org/m", max_chunks=max_chunks)
+    written = json.loads(render_json(report))["corpus"]
+    assert (written["chunk_length"], written["stride"], written["n_tokens"]) == (4, 4, n_tokens)
+
+
+def test_scored_provenance_makes_a_numpy_token_count_a_plain_int():
+    """Bug: only the lengths are converted, and an unsliced corpus keeps its np.int64 count."""
+    plain = _declared(4, 4, 4)
+    counted = dataclasses.replace(plain.provenance, n_tokens=np.int64(8))
+    n_tokens = scored_provenance(dataclasses.replace(plain, provenance=counted), 2).n_tokens
+    assert (type(n_tokens), n_tokens) == (int, 8)
+
+
+@pytest.mark.parametrize("declared", [4, None, 4.0])
+def test_scored_provenance_returns_the_same_object_when_nothing_changes(declared):
+    """Bug: the provenance is copied for no reason, or a value that is no integer is converted
+    or raises."""
+    corpus = _declared(declared, 4, 4)
+    assert scored_provenance(corpus, 2) is corpus.provenance

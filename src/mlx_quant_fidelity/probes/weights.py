@@ -29,7 +29,13 @@ from mlx_quant_fidelity.probes._paired import (
     report_chunk_progress,
 )
 from mlx_quant_fidelity.probes._preload import load_checked, preload_check
-from mlx_quant_fidelity.probes.kv import MAX_CHUNK_LENGTH, _longest_window, _paired_logits_bytes
+from mlx_quant_fidelity.probes.kv import (
+    MAX_CHUNK_LENGTH,
+    _known_length,
+    _longest_window,
+    _paired_logits_bytes,
+    _require_declared_length,
+)
 from mlx_quant_fidelity.report import (
     METHOD_NOT_RECORDED_WARNING,  # re-exported: the standing caveat lives with the renderer
     WeightFidelityReport,
@@ -456,7 +462,9 @@ def measure_weight_fidelity(
     Both models are scored teacher-forced on identical corpus tokens (no KV cache). The drift
     bundles quantized-matmul kernel numerics (the deployed model's real cost), with no
     quantized-attention confound. Raises ModelMismatchError (incomparable pair),
-    InsufficientMemoryError (pair too large for the device), ExactZeroError (identical repos).
+    InsufficientMemoryError (pair too large for the device), ExactZeroError (identical repos),
+    CorpusError (such as a chunk to score that is longer than the corpus declares, or a declared
+    length that is missing or not an integer).
 
     Args:
         quant_model_id: Local path or HF repo id of the quantized model (no inline ``@revision``
@@ -485,6 +493,10 @@ def measure_weight_fidelity(
         raise CorpusError(
             "every corpus chunk must have at least 2 tokens (one teacher-forced position)."
         )
+    window = _DEFAULT_WINDOW
+    if corpus is not None:
+        window = _known_length(corpus)
+        _require_declared_length(corpus, max_chunks)
     reference_checked = preload_check(
         reference_model_id, reference_revision, allow_custom_code=allow_custom_code
     )
@@ -498,7 +510,6 @@ def measure_weight_fidelity(
     # legacy quantization_config blocks); the post-load gate below is the authoritative re-check.
     _gate_configs(quant_config=quant_config_pre, reference_config=reference_config, pre_load=True)
 
-    window = corpus.provenance.chunk_length if corpus is not None else _DEFAULT_WINDOW
     if window > MAX_CHUNK_LENGTH:
         raise CorpusError(
             f"corpus.provenance.chunk_length={window} exceeds MAX_CHUNK_LENGTH="
