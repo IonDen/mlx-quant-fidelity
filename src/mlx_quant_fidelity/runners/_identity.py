@@ -16,7 +16,9 @@ from pathlib import Path
 # a width the gate never saw. It must be scored again, so that it passes the gate.
 # KV bumped to 7: the cost now counts the K and V widths separately (K 192 / V 128 on
 # deepseek_v2), so a partial costed with V at K's width must be scored again, not ranked.
-KV_PARTIAL_SCHEMA_VERSION = 7
+# KV bumped to 8: a stock partial written on mlx-lm 0.32.2 could hold measured bytes that include
+# unused buffer space, so it must be scored again, not resumed.
+KV_PARTIAL_SCHEMA_VERSION = 8
 WEIGHT_PARTIAL_SCHEMA_VERSION = 3  # bumped: identity now carries mlx/mlx-lm versions
 
 # The footing every `compare kv` row is ranked on, regardless of a method's native footing.

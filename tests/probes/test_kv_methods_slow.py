@@ -399,3 +399,28 @@ def test_vonly_measured_equals_analytic_at_offset_511(loaded_with_vonly_port):
     mx.clear_cache()
     assert rep.measured_kv_bytes_per_token == 37376
     assert not any("differs from the analytic" in w for w in rep.warnings)
+
+
+def test_vonly_analytic_equals_measured_in_deployment_mode(loaded_with_vonly_port, monkeypatch):
+    """Bug: the prefix converted at the boundary is replayed or counted with its unused tail.
+
+    A padded replay raises the stored bytes and the offset together, so the ratio alone cannot
+    see it: 100 prefix tokens replayed as 256 would end at offset 667, not 511.
+    """
+    model, tok = loaded_with_vonly_port
+    corpus = _tiny_corpus(tok, chunk_length=512, n_chunks=1, repeats=200)
+    offsets = []
+    count = TurboQuantVOnlyKVMethod.measured_bytes
+
+    def _count_and_note_offsets(self, cache):
+        offsets.append([layer.offset for layer in cache])
+        return count(self, cache)
+
+    monkeypatch.setattr(TurboQuantVOnlyKVMethod, "measured_bytes", _count_and_note_offsets)
+    rep = score_kv_config(
+        model, corpus, model_id=MODEL, method=TurboQuantVOnlyKVMethod(v_bits=4), quantize_start=100
+    )
+    # The start-up check counts its own 8 tokens first; the last count is the scored chunk:
+    # 16 layers, 512 - 1 tokens fed.
+    assert offsets[-1] == [511] * 16
+    assert rep.measured_kv_bytes_per_token == 37376

@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -342,6 +345,64 @@ def test_every_load_site_passes_the_opt_in_to_the_tokenizer(monkeypatch, site, a
     assert received == [{"trust_remote_code": allow}] * expected_loads
 
 
+_NOT_SENT = object()
+
+
+@pytest.mark.parametrize("site", _SITES)
+@pytest.mark.parametrize("allow", [False, True])
+def test_the_opt_in_reaches_a_load_that_asks_for_it(monkeypatch, site, allow):
+    """Bug: --allow-custom-code is not handed to an mlx-lm that asks for it (allow=True), or
+    something is sent although the user gave no flag (allow=False)."""
+    import mlx_lm
+
+    _stub_kv_before_load(monkeypatch)
+    _stub_weights_before_load(monkeypatch)
+    received: list[object] = []
+
+    def asking_load(
+        repo,
+        *,
+        tokenizer_config=None,
+        revision=None,
+        lazy=False,
+        return_config=False,
+        trust_remote_code=_NOT_SENT,
+    ):
+        received.append(trust_remote_code)
+        if repo == "org/ref":  # the weights probe loads the reference first, then the quant
+            return object(), object(), {"model_type": "llama", "vocab_size": 3}
+        raise _StopError
+
+    monkeypatch.setattr(mlx_lm, "load", asking_load)
+    with pytest.raises(_StopError):
+        _run_site(site, allow_custom_code=allow)
+    expected_loads = 2 if site == "weights" else 1
+    assert received == [True if allow else _NOT_SENT] * expected_loads
+
+
+@pytest.mark.parametrize("site", _SITES)
+@pytest.mark.parametrize("allow", [False, True])
+def test_a_load_without_the_parameter_is_called_without_it(monkeypatch, site, allow):
+    """Bug: an mlx-lm without the parameter (0.31.3) gets an unknown argument. Sent always, it
+    breaks every run there; sent with the flag, it breaks every --allow-custom-code run."""
+    import mlx_lm
+
+    _stub_kv_before_load(monkeypatch)
+    _stub_weights_before_load(monkeypatch)
+    loaded: list[str] = []
+
+    def older_load(repo, *, tokenizer_config=None, revision=None, lazy=False, return_config=False):
+        loaded.append(repo)
+        if repo == "org/ref":
+            return object(), object(), {"model_type": "llama", "vocab_size": 3}
+        raise _StopError
+
+    monkeypatch.setattr(mlx_lm, "load", older_load)
+    with pytest.raises(_StopError):
+        _run_site(site, allow_custom_code=allow)
+    assert loaded == (["org/ref", "org/quant"] if site == "weights" else ["org/name"])
+
+
 def test_opted_in_tokenizer_code_loads(monkeypatch):
     """With the opt-in the remote-code tokenizer loads: the gated fake gets past AutoTokenizer
     (and stops the run there) instead of refusing."""
@@ -385,3 +446,47 @@ def test_opted_in_remote_code_error_is_not_reworded_as_a_missing_opt_in(monkeypa
     with pytest.raises(ValueError, match="trust_remote_code=True") as exc:
         cmp._load_model("org/name", "rev", allow_custom_code=True)
     assert not isinstance(exc.value, UntrustedModelCodeError)
+
+
+# ---------------------------------------------------------------------------
+# The opt-in for a repo's own model file, against the installed mlx-lm
+# ---------------------------------------------------------------------------
+
+
+def _folder_with_its_own_model_file(path):
+    """A local model folder whose config.json names a model file that only raises."""
+    import mlx.core as mx
+
+    (path / "config.json").write_text(json.dumps({"model_type": "llama", "model_file": "model.py"}))
+    (path / "model.py").write_text('raise RuntimeError("model file ran")\n')
+    mx.save_safetensors(str(path / "model.safetensors"), {"w": mx.zeros((1,))})
+    return str(path)
+
+
+def test_the_opted_in_model_file_runs_on_the_installed_mlx_lm(tmp_path):
+    """Bug: load_checked does not hand the opt-in to mlx_lm.load, so an mlx-lm that asks for
+    it refuses the model file the user allowed."""
+    import mlx_lm
+
+    folder = _folder_with_its_own_model_file(tmp_path)
+    with pytest.raises(RuntimeError, match="model file ran"):
+        _preload.load_checked(mlx_lm.load, folder, allow_custom_code=True)
+
+
+def test_kv_command_runs_the_opted_in_model_file(tmp_path):
+    """Bug: `kv --allow-custom-code` ends in mlx-lm's own refusal, shown as an internal error.
+
+    A real process, because only the console entry turns an exception into that message. The
+    model file raises, so exit code 1 is right either way: what tells the two apart is whose
+    error is printed.
+    """
+    folder = _folder_with_its_own_model_file(tmp_path)
+    done = subprocess.run(
+        [sys.executable, "-m", "mlx_quant_fidelity.cli", "kv", folder, "--allow-custom-code"],
+        env={**os.environ, "HF_HUB_OFFLINE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert "model file ran" in done.stderr, f"exit code {done.returncode}: {done.stderr}"

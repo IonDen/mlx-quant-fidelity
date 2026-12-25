@@ -3011,3 +3011,37 @@ def test_report_working_set_counts_the_value_width_on_deepseek_v2(monkeypatch):
         method=_WidthWorkingSetMethod(),
     )
     assert report.working_set_bytes_per_token == 320
+
+
+class _FakeRealCacheModel(_FakeDivergentModel):
+    """_FakeDivergentModel that fills the real mlx-lm caches it is given: 2 layers, 2 KV heads,
+    head_dim 64, float16."""
+
+    def __init__(self):
+        super().__init__()
+        self.args.num_key_value_heads = 2
+        self.layers = [object(), object()]
+
+    def __call__(self, inp, cache=None):
+        kv = mx.zeros((1, 2, inp.shape[1], 64), dtype=mx.float16)
+        for layer in cache:
+            layer.update_and_fetch(kv, kv)
+        return super().__call__(inp, cache=cache)
+
+
+@pytest.mark.parametrize("chunk_length", [300, 512])
+def test_stock_report_on_real_caches_has_no_false_bytes_note(chunk_length):
+    """Bug: the measured bytes include the unused tail of the cache buffer (299 or 511 stored
+    tokens in a 512-token buffer), so a stock report says they differ from the analytic cost.
+
+    By hand: a 64-wide row at 4 bits is 32 B + 4 B of fp16 scale and bias = 36 B; K and V,
+    2 heads, 2 layers: 36 * 2 * 2 * 2 = 288 B/token.
+    """
+    report = score_kv_config(
+        _FakeRealCacheModel(),
+        _kv_corpus(1, chunk_length),
+        model_id="org/m",
+        method=StockKVMethod(bits=4, group_size=64),
+    )
+    assert [w for w in report.warnings if "differs from the analytic" in w] == []
+    assert report.measured_kv_bytes_per_token == 288

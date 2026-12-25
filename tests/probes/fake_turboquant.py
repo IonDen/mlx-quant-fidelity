@@ -11,6 +11,7 @@ import types
 from pathlib import Path
 
 import mlx.core as mx
+from mlx_lm.models.cache import KVCache
 
 # The file the fake module claims to load from, and the one file its fake distribution lists.
 FAKE_PORT_ORIGIN = Path(__file__).resolve()
@@ -98,14 +99,34 @@ class _FakeVTq:
     def __init__(self, bits):
         self.quant_bits = bits
         self._v_deq_buf = None
+        self._shape = None
+        self._tokens = 0
+
+    def store(self, values):
+        b, h, s, d = values.shape
+        self._shape = (b, h, d)
+        self._tokens += s
+        self._v_deq_buf = values  # the real port retains a dequant buffer until trim()
+
+    @property
+    def state(self):
+        """Packed V and fp32 norms, cut to the stored tokens as the real inner cache cuts them."""
+        if self._shape is None:
+            return []
+        b, h, d = self._shape
+        packed = mx.zeros((b, h, self._tokens, _packed_dim(d, self.quant_bits)), dtype=mx.uint32)
+        return [packed, mx.zeros((b, h, self._tokens), dtype=mx.float32)]
 
 
 class FakeVOnlyTurboQuantCache:
     """Fakes ``turboquant_mlx.v_only_cache.VOnlyTurboQuantCache`` at the pinned commit's shape.
 
-    ``state`` returns 4 arrays: fp16 K, fp16 V (the port's unused duplicate, stored only because
-    K reuses a plain ``KVCache`` that always stores both sides), packed V, fp32 norms — the same
-    4-array shape :func:`turboquant_bytes_per_token`'s v-only sibling formula counts.
+    As in the port, K goes into a real mlx-lm ``KVCache``, which also stores an unused duplicate
+    of V, and a filled cache's ``state`` joins that cache's ``state`` with packed V and fp32 norms.
+    So it holds whatever the installed mlx-lm puts there, unused buffer space included.
+
+    An empty cache's ``state`` always raises here, as the port's does with mlx-lm 0.31.3. With
+    mlx-lm 0.32.2 the port returns ``[None, None, 0]`` instead.
     """
 
     # signature matches the pinned port: (bits=3, seed=42, no_v_buffer=False)
@@ -114,48 +135,34 @@ class FakeVOnlyTurboQuantCache:
         self.seed = seed
         self.no_v_buffer = no_v_buffer
         self._offset_value = 0
-        self._shape = None
-        self._dtype = None  # the real port's inner KVCache stores whatever dtype it's fed
         self.trim_calls = []
+        self._k_cache = KVCache()  # stores K and the duplicate V in whatever dtype it's fed
         self._v_tq = _FakeVTq(bits)
 
     @property
     def offset(self):
         # The real port exposes `offset` as a class-level property too (`return
         # self._k_cache.offset`) -- a required-attrs guard that checks `hasattr(cls, "offset")`
-        # needs the fake's shape to match, not just its instance-level behavior (task-6 F1).
+        # needs the fake's shape to match, not just its instance-level behavior.
         return self._offset_value
 
     def update_and_fetch(self, keys, values):
-        b, h, s, d = keys.shape
-        self._shape = (b, h, d)
-        self._dtype = keys.dtype
-        self._offset_value += s
-        self._v_tq._v_deq_buf = values  # the real port retains a dequant buffer until trim()
+        self._k_cache.update_and_fetch(keys, values)
+        self._v_tq.store(values)
+        self._offset_value += keys.shape[2]
         return mx.round(keys, 1), mx.round(values, 1)
 
     @property
     def state(self):
-        if self._shape is None:
-            # Mirrors the REAL port's bug: VOnlyTurboQuantCache.state does
-            # `list(self._k_cache.state) if self._k_cache.state else []`, and mlx-lm's
+        if self._k_cache.keys is None:
+            # Mirrors the REAL port on mlx-lm 0.31.3: VOnlyTurboQuantCache.state does
+            # `list(self._k_cache.state) if self._k_cache.state else []`, and that release's
             # KVCache.state dereferences `self.keys.shape` unconditionally -- on a fresh
             # (empty) cache `keys` is None, so this raises before the `else []` can ever
             # apply. A guard that probes `hasattr(instance, "state")` swallows this raise
-            # and misreports the genuine port as missing the attribute (task-6 F1).
+            # and misreports the genuine port as missing the attribute.
             raise AttributeError("'NoneType' object has no attribute 'shape'")
-        b, h, d = self._shape
-        # K and the unused duplicate V are stored in whatever dtype update_and_fetch received
-        # (the real port's inner plain KVCache does the same) -- NOT hardcoded fp16, so a
-        # probe that feeds fp32 zeros desyncs from bytes_per_token's fp16 assumption and this
-        # fake catches it, matching what direct verification against the real port found.
-        k = mx.zeros((b, h, self.offset, d), dtype=self._dtype)
-        v_dup = mx.zeros((b, h, self.offset, d), dtype=self._dtype)
-        packed = mx.zeros(
-            (b, h, self.offset, _packed_dim(d, self._v_tq.quant_bits)), dtype=mx.uint32
-        )
-        norms = mx.zeros((b, h, self.offset), dtype=mx.float32)
-        return [k, v_dup, packed, norms]
+        return list(self._k_cache.state) + list(self._v_tq.state)
 
     def trim(self, n):
         self.trim_calls.append(n)
@@ -196,7 +203,7 @@ def _flatten_class_dict(cls):
 
     Most-derived definition wins. Used to build a "genuinely missing an attribute" fake for
     ``TurboQuantVOnlyKVMethod``: its ``_cache_cls`` checks required attrs at the CLASS level
-    (``hasattr(cls, attr)``, task-6 F1), so a raising ``property`` (the trick used for the
+    (``hasattr(cls, attr)``), so a raising ``property`` (the trick used for the
     uniform method below, which still checks at the instance level) would NOT simulate
     "missing" there -- the property descriptor is still present on the class either way.
     """

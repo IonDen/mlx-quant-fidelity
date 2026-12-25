@@ -45,7 +45,8 @@ def test_partial_coverage_on_real_hybrid(loaded_hybrid):
         f"partial={report.kv_partial} "
         f"quantized={report.kv_layers_quantized}/{report.kv_layers_total} "
         f"skipped={report.kv_layers_skipped} kl_mean={report.kl.mean:.4f} "
-        f"peak={report.peak_memory_bytes / 1e9:.2f}GB"
+        f"peak={report.peak_memory_bytes / 1e9:.2f}GB "
+        f"measured_kv_bytes_per_token={report.measured_kv_bytes_per_token}"
     )
     assert report.kv_partial is True
     assert report.cache_supported is True
@@ -56,5 +57,11 @@ def test_partial_coverage_on_real_hybrid(loaded_hybrid):
     # engaged well above float noise (recorded 0.0553; matches test_stress_quantization_engages's floor)
     assert report.kl.mean > 0.01
     assert any("hypothetical partial" in w for w in report.warnings)
+    # By hand, from mlx-lm's gemma3_text defaults (1 KV head, head_dim 256, window 512 > 63 tokens
+    # fed) and 2-byte activations:
+    #   sliding layer: 256 * 2 B * 2 sides = 1024 B, times 22 = 22528
+    #   4-bit layer: (256 / 2 B codes + 4 groups * (2 + 2) B scale and bias) * 2 sides = 288 B,
+    #   times 4 = 1152
+    assert report.measured_kv_bytes_per_token == 23680
     # the misattributed "measured vs analytic bytes/token" warning must not fire on a partial report
     assert not any("differs from the analytic" in w for w in report.warnings)
