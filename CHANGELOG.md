@@ -3,6 +3,34 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.3] - 2026-12-25
+
+Upgrade if you run 0.12.2 and score windows longer than 512 tokens, whatever your mlx version: its memory check counts less than the scoring step needs, so a long window can pass the check and then use far more memory than the check allowed for. The gap is larger with mlx 0.32.1 or newer, where mlx changed `log_softmax` (0.32.0 does not have the change). On mlx 0.31.2, small stand-in models also went above the 7 arrays that 0.12.2 counts (one array is the model's full fp32 output for one window), while the one run on a real model there stayed under it.
+
+Upgrade, too, if you use mlx-lm 0.32.2. With it, 0.12.2 stops with an error when `--quantize-start` is above 0 and you use `turboquant`, `turboquant-vonly`, `affine` or `--control`.
+
+Run `pip install -U mlx-quant-fidelity`, or `uv pip install -U mlx-quant-fidelity` (`uv tool upgrade mlx-quant-fidelity` for a tool install). The check is stricter, so some runs that 0.12.2 accepts are now refused. A Python call also fails now if its corpus declares a chunk length shorter than a chunk to be scored.
+
+Nothing in this release was run on a real model. The whole test suite that needs no model weights was run on mlx 0.33.0 and 0.32.5 with mlx-lm 0.32.2, and on mlx 0.31.2 with mlx-lm 0.31.3.
+
+### Fixed
+
+- The memory check counted too little. In 0.12.2 it counted 7 arrays. On small stand-in models, the 0.12.2 scoring step typically peaked at about 9 to 13.5 arrays for one chunk on mlx 0.32.5 and 0.33.0, and at about 7 to 9.5 on 0.31.2, depending on the mode and the size. With mlx 0.32.1 or newer, `log_softmax` needs one more such array per call. Single runs can go much higher. The four per-position results (KL, top-token flip and the two negative log-likelihoods) are now computed one after the other. They are the same bit for bit, and on the same stand-ins the new step never went above 8.5 arrays on mlx 0.32.5 and 0.33.0, or 6.5 on 0.31.2.
+- The check now counts 10 arrays. That count was measured on small stand-in models on mlx 0.31.2, 0.32.5 and 0.33.0, and a run on real weights has not confirmed it yet. To measure the stand-in peaks yourself, run `uv run --no-sync python scripts/measure_scoring_peak.py`. It uses small random stand-ins and downloads nothing. The records are in `_artifacts/samples/scoring_peak/`, from an M1 Max with 32 GB on macOS 27.3. The one measurement on a real model (Llama-3.2-1B-4bit, mlx 0.31.2, with the earlier scoring step) came to about 6.6 arrays. That is lower than stand-ins reach with the same code, probably because mlx frees some buffers earlier when the arrays are large.
+- On `minicpm3`, `deepseek_v2` and `youtu_llm`, the check now sizes the KV cache on the heads and widths the model really stores. MiniCPM3-4B at a 4096-token window was counted about 0.65 GB too low. On `deepseek_v2` and `youtu_llm`, the cost column changes too when the config has fewer KV heads than attention heads. `minicpm3` still gets no cost. The MiniCPM3 widths were not run on a real model.
+- The mlx-lm 0.32.2 problem listed under 0.12.2 is fixed. `--quantize-start` above 0 works again for `turboquant`, `turboquant-vonly` and `affine` and for `--control`, and the measured bytes per token no longer counts unused buffer space. Not run on a real model.
+- With mlx-lm 0.32.2, 0.12.2 did not hand `--allow-custom-code` (Python: `allow_custom_code=True`) on for a repo that names its own model file (`model_file` in its config), so mlx-lm refused to load it although the flag was given. The flag is handed on now, only when you pass it. Defaults do not change. Not run on a real model.
+
+### Changed
+
+- The memory check is stricter (figures calculated, not run). At a vocabulary of 128,256, a 4096-token window now counts 19.6 GiB, up from 13.7. The limit for this estimate is never above 14 GiB, so that window is now refused on every Mac. On a 32 GB M1 Max the longest `kv` window at that vocabulary is 2931 tokens, and on that Mac 4096 still passes up to a vocabulary of 91,772. Both are for the stock cache without `--control`; the model weights and the KV cache must also fit, which can shorten the window. Larger vocabularies are in [docs/measurement-principles.md](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/measurement-principles.md#drift-by-position-depth).
+- On an 8 GB Mac, assuming a working set of 5.3 GiB, the default window of 512 tokens at a vocabulary of 128,256 now counts 2.44 GiB (1.71 before) against a limit of 2.1 GiB and is refused; 440 passes. These are calculated, too.
+- A vocabulary of 262,144 at the default window now counts 4.99 GiB (calculated). Where that passes, for example on a 32 GB M1 Max, the report now carries a memory warning.
+- The memory check of the weight probe (`weights`, `compare weights`) uses the same count of 10 arrays.
+- A refusal that depends on the window length now names the longest one that fits. In `kv` and `compare kv` it is the largest `--chunk-length` for the same model, method and mode. The weight probe names the longest window for a corpus passed from Python. If no length fits, the message of `kv` and `compare kv` says so.
+- New refusal for Python callers: `measure_kv_fidelity` and `measure_weight_fidelity` raise `CorpusError` when a chunk to be scored is longer than the corpus's own `provenance.chunk_length`. Before, the call ran and the memory check used the shorter, wrong length. If your call fails now, declare the length of the longest chunk when you build the corpus (the provenance object is frozen; `dataclasses.replace` makes a corrected copy), or pass shorter chunks. The declared length must also be a whole number: a float is refused, a NumPy integer is converted, and a missing length now raises `CorpusError` instead of `TypeError`.
+- An unfinished `compare kv` run from 0.12.2 starts over, because the format of saved partial results changed.
+
 ## [0.12.2] - 2026-12-13
 
 A security release. If `pip show transformers` reports anything older than 5.17.0, upgrade: `pip install -U mlx-quant-fidelity`, or `uv pip install -U mlx-quant-fidelity` (`uv tool upgrade mlx-quant-fidelity` for a tool install). Two things may surprise you. The newest transformers moves huggingface-hub from 1.x to 2.x (transformers 5.17.0 itself still takes 1.x). And some models now need `--allow-custom-code` (see Changed). The release adds one exception class, `TransformersVersionError`, and changes no other API.

@@ -14,6 +14,7 @@ before anything touches the GPU.
 
 import importlib
 import importlib.metadata
+import inspect
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -306,8 +307,13 @@ def load_checked(
     Passes ``tokenizer_config={"trust_remote_code": allow_custom_code}`` so transformers never
     prompts, and turns its refusal into UntrustedModelCodeError when no opt-in was given. An
     unsupported transformers is refused first, opt-in or not, and ``load`` is never called.
+
+    With the opt-in, a ``load`` that has a ``trust_remote_code`` parameter (mlx-lm 0.32.2 asks for
+    it before running a repo's model file; 0.31.3 has none) also gets ``trust_remote_code=True``.
     """
     require_supported_transformers()
+    if allow_custom_code and "trust_remote_code" in inspect.signature(load).parameters:
+        kwargs["trust_remote_code"] = True
     try:
         return load(model, tokenizer_config={"trust_remote_code": allow_custom_code}, **kwargs)
     except ValueError as exc:

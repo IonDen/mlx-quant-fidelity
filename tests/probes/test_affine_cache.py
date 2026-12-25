@@ -21,7 +21,8 @@ def test_equal_bits_state_identical_to_stock_to_quantized():
     base = KVCache()
     base.update_and_fetch(k, v)
     stock_q = base.to_quantized(group_size=64, bits=4)
-    (sk, sv) = stock_q.state  # each side a (wq, scales, biases) triple sliced to offset
+    # each side a (wq, scales, biases) triple, cut to the stored tokens
+    sk, sv = ([a[..., : stock_q.offset, :] for a in s] for s in (stock_q.keys, stock_q.values))
     aff = _AffineCache(k_bits=4, v_bits=4, group_size=64)
     aff.update_and_fetch(k, v)
     ak_wq, ak_s, ak_b, av_wq, av_s, av_b = aff.state
@@ -80,7 +81,7 @@ def test_trim_drops_from_the_end():
 
 
 def test_affine_convert_prefix_uses_offset_sliced_state():
-    """Reds if convert_prefix replays the step-padded keys/values buffer instead of ``state``.
+    """Reds if convert_prefix replays the step-padded keys/values buffer instead of the stored tokens.
 
     A real KVCache allocates in steps of 256, so 10 tokens sit in a 256-slot buffer; replaying
     that buffer gives the affine cache 256 positions (offset 256) of mostly zeros.
@@ -100,6 +101,20 @@ def test_affine_convert_prefix_uses_offset_sliced_state():
     atol = 2**-10 * float(mx.abs(k).max())
     assert mx.allclose(got, want, atol=atol, rtol=0.0)
     assert not mx.allclose(got, k, atol=atol, rtol=0.0)
+
+
+def test_affine_convert_prefix_replays_the_values_as_values():
+    """Bug: the replay feeds the keys on both sides; offset, shapes and byte count stay right."""
+    k, v = _kv(0, s=10)
+    fp = KVCache()
+    fp.update_and_fetch(k, v)
+    (out,) = AffineKVMethod(k_bits=8, v_bits=4).convert_prefix([fp])
+    got = mx.dequantize(*out.state[3:], group_size=64, bits=4).astype(mx.float32)
+    want = v.astype(mx.float32)
+    # One group of 64 is a whole row, and 4 bits cut its range into 15 steps.
+    step = (want.max(axis=-1, keepdims=True) - want.min(axis=-1, keepdims=True)) / 15
+    assert got.shape == want.shape
+    assert mx.all(mx.abs(got - want) <= step)
 
 
 def test_affine_probe_capability_accepts_plain_kvcaches():

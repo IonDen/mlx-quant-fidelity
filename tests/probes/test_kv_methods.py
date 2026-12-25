@@ -2,10 +2,11 @@
 
 import json
 import sys
+import types
 
 import mlx.core as mx
 import pytest
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models.cache import CacheList, ChunkedKVCache, KVCache, RotatingKVCache
 from tests.probes.fake_kv_method import FakeKVMethod
 from tests.probes.fake_turboquant import install_fake_port
 
@@ -326,6 +327,121 @@ def test_stored_state_bytes_walks_nested_state_and_skips_non_arrays():
     assert stored_state_bytes([stock_like, turbo_like]) == 840
     assert stored_state_bytes([empty]) == 0
     assert stored_state_bytes([none_leaf]) == 0
+
+
+def _filled(cache, n):
+    """Feed ``n`` float16 tokens (8 heads, 64 wide) into a real mlx-lm cache; return the cache."""
+    x = mx.zeros((1, 8, n, 64), dtype=mx.float16)
+    cache.update_and_fetch(x, x)
+    return cache
+
+
+def test_stored_bytes_of_a_real_full_precision_cache_are_the_stored_tokens():
+    """Bug: the padding to the next 256 is counted (512 tokens instead of 300)."""
+    # 64 wide * 2 B * 2 sides * 8 heads * 300 tokens
+    assert stored_state_bytes([_filled(KVCache(), 300)]) == 614_400
+
+
+def test_stored_bytes_of_a_real_quantized_cache_are_the_stored_tokens():
+    """Bug: the padded packed arrays are counted."""
+    quantized = _filled(KVCache(), 300).to_quantized(group_size=64, bits=4)
+    # (32 B codes + 2 B scale + 2 B bias) * 2 sides * 8 heads * 300 tokens
+    assert stored_state_bytes([quantized]) == 172_800
+
+
+def test_stored_bytes_of_an_empty_real_cache_are_zero():
+    """Bug: an unfilled layer crashes the count (mlx-lm 0.31.3 raises inside ``state``)."""
+    assert stored_state_bytes([KVCache()]) == 0
+
+
+def test_stored_bytes_recurse_into_a_cache_list():
+    """Bug: nested caches are counted with their padding."""
+    nested = CacheList(_filled(KVCache(), 300), _filled(KVCache(), 10))
+    # 2048 B per token * (300 + 10) tokens
+    assert stored_state_bytes([nested]) == 634_880
+
+
+def test_stored_bytes_of_a_chunked_cache_are_the_stored_tokens():
+    """Bug: ChunkedKVCache is left out of the cut."""
+    assert stored_state_bytes([_filled(ChunkedKVCache(8192), 300)]) == 614_400
+
+
+def test_stored_bytes_of_a_chunked_cache_leave_out_the_dropped_front():
+    """Bug: the cut uses ``offset`` alone, which still counts tokens dropped from the front."""
+    cache = _filled(ChunkedKVCache(100), 256)
+    cache.maybe_trim_front()  # keeps the last 100 of 256
+    _filled(cache, 10)
+    # 2048 B per token * 110 tokens held (offset is 266)
+    assert stored_state_bytes([cache]) == 225_280
+
+
+def test_stored_bytes_of_a_rotating_cache_after_a_one_token_update():
+    """Bug: one token allocates a 256-slot buffer, and the whole buffer is counted."""
+    # 64 wide * 2 B * 2 sides * 8 heads = 2048 B per token
+    assert stored_state_bytes([_filled(RotatingKVCache(max_size=512), 1)]) == 2_048
+
+
+def test_stored_bytes_of_a_rotating_cache_grown_by_one_token():
+    """Bug: the 256 slots added for the 64th token are counted (319 tokens instead of 64)."""
+    cache = _filled(_filled(RotatingKVCache(max_size=512), 63), 1)
+    assert stored_state_bytes([cache]) == 131_072  # 2048 B * 64 tokens
+
+
+def test_stored_bytes_of_a_rotated_window_are_the_window():
+    """Bug: the count stops at the write position (4 after the wrap) instead of the 16 held."""
+    cache = RotatingKVCache(max_size=16)
+    for _ in range(20):
+        _filled(cache, 1)
+    assert stored_state_bytes([cache]) == 32_768  # 2048 B * 16 tokens
+
+
+def test_stored_bytes_of_a_first_fill_longer_than_the_window_are_all_its_tokens():
+    """Bug: the count stops at the window size, but a first fill is stored whole."""
+    cache = _filled(RotatingKVCache(max_size=16), 40)
+    assert stored_state_bytes([cache]) == 81_920  # 2048 B * 40 tokens
+
+
+def test_stored_bytes_of_an_empty_rotating_cache_are_zero():
+    """Bug: the count cuts ``keys`` while it is None, or reads ``state``, which mlx-lm 0.31.3
+    raises from on an empty cache."""
+    assert stored_state_bytes([RotatingKVCache(max_size=512)]) == 0
+
+
+def test_stored_bytes_of_a_rotating_cache_inside_a_cache_list():
+    """Bug: the rotating rule is applied to top-level layers only."""
+    nested = CacheList(_filled(RotatingKVCache(max_size=512), 1), _filled(KVCache(), 10))
+    assert stored_state_bytes([nested]) == 22_528  # 2048 B * (1 + 10) tokens
+
+
+class _OwnStateKVCache(KVCache):
+    state = property(lambda self: [mx.zeros((1, 1, 3, 4), dtype=mx.float32)])
+
+
+class _OwnStateCacheList(CacheList):
+    state = property(lambda self: [mx.zeros((1, 1, 3, 4), dtype=mx.float32)])
+
+
+def test_a_kvcache_subclass_with_its_own_state_is_counted_as_it_returns():
+    """Bug: the rule keys on isinstance and cuts a layout it does not know."""
+    assert stored_state_bytes([_filled(_OwnStateKVCache(), 300)]) == 48
+
+
+def test_a_cache_list_subclass_with_its_own_state_is_counted_as_it_returns():
+    """Bug: the rule keys on isinstance and counts the inner caches instead."""
+    assert stored_state_bytes([_OwnStateCacheList(_filled(KVCache(), 300))]) == 48
+
+
+def test_convert_prefix_refuses_a_cache_it_cannot_read():
+    """Bug: a layer that is not one of mlx-lm's plain caches is replayed on a guess."""
+    with pytest.raises(CacheNotQuantizableError, match="_OwnStateKVCache"):
+        AffineKVMethod(k_bits=8, v_bits=4).convert_prefix([_filled(_OwnStateKVCache(), 10)])
+
+
+def test_convert_prefix_refuses_a_rotating_cache():
+    """Bug: the class is added to the caches a replay can read; a rotated window is not a prefix
+    in token order."""
+    with pytest.raises(CacheNotQuantizableError, match="RotatingKVCache"):
+        AffineKVMethod(k_bits=8, v_bits=4).convert_prefix([_filled(RotatingKVCache(512), 10)])
 
 
 # --- TurboQuantKVMethod: pure ----------------------------------------------------
@@ -659,7 +775,6 @@ def test_parse_method_spec_affine():
 
 
 # --- TurboQuantVOnlyKVMethod: pure -------------------------------------------------
-# The seven tests below are Appendix C of the task-6 brief, verbatim.
 
 
 def test_vonly_label_params_and_validation():
@@ -669,9 +784,9 @@ def test_vonly_label_params_and_validation():
     assert m.label == "turboquant-vonly:3"
     assert TurboQuantVOnlyKVMethod(v_bits=3, seed=7).label == "turboquant-vonly:3:7"
     assert m.params == {"v_bits": 3, "seed": 42}
-    with pytest.raises(ValueError):  # noqa: PT011 -- Appendix C verbatim
+    with pytest.raises(ValueError):  # noqa: PT011 -- any ValueError is the contract
         TurboQuantVOnlyKVMethod(v_bits=8)
-    with pytest.raises(ValueError):  # noqa: PT011 -- Appendix C verbatim
+    with pytest.raises(ValueError):  # noqa: PT011 -- any ValueError is the contract
         TurboQuantVOnlyKVMethod(v_bits=3, seed=0)
 
 
@@ -827,6 +942,136 @@ def test_vonly_behavioural_contract_requires_populated_buffer(monkeypatch):
         TurboQuantVOnlyKVMethod(v_bits=4).probe_capability([KVCache()])
 
 
+def _filled_vonly_state():
+    """The four arrays a V-only cache holds after the probe's 8 fp16 tokens (1 head, 64 wide)."""
+    return [
+        mx.zeros((1, 1, 8, 64), dtype=mx.float16),  # K
+        mx.zeros((1, 1, 8, 64), dtype=mx.float16),  # unused copy of V
+        mx.zeros((1, 1, 8, 8), dtype=mx.uint32),  # packed V at 4 bits
+        mx.zeros((1, 1, 8), dtype=mx.float32),  # V norms
+    ]
+
+
+@pytest.mark.parametrize("part", ["_k_cache", "_v_tq"])
+def test_vonly_behavioural_contract_names_a_missing_part(monkeypatch, part):
+    """Bug: the byte count reads a part the port no longer has and dies with AttributeError."""
+    install_fake_port(monkeypatch)
+    import turboquant_mlx.v_only_cache as vonly_mod
+
+    fill = vonly_mod.VOnlyTurboQuantCache.update_and_fetch
+
+    def _fill_then_drop(self, keys, values):
+        out = fill(self, keys, values)
+        delattr(self, part)
+        return out
+
+    monkeypatch.setattr(vonly_mod.VOnlyTurboQuantCache, "update_and_fetch", _fill_then_drop)
+    monkeypatch.setattr(vonly_mod.VOnlyTurboQuantCache, "state", _filled_vonly_state())
+    with pytest.raises(
+        MethodUnavailableError, match=f"has no {part} after.*{TURBOQUANT_PINNED_COMMIT}"
+    ):
+        TurboQuantVOnlyKVMethod(v_bits=4).probe_capability([KVCache()])
+
+
+@pytest.mark.parametrize("part", ["_k_cache", "_v_tq"])
+def test_vonly_behavioural_contract_names_a_part_without_a_state(monkeypatch, part):
+    """Bug: the byte count reads ``state`` off a part that has none and dies with AttributeError."""
+    install_fake_port(monkeypatch)
+    import turboquant_mlx.v_only_cache as vonly_mod
+
+    fill = vonly_mod.VOnlyTurboQuantCache.update_and_fetch
+
+    def _fill_then_replace(self, keys, values):
+        out = fill(self, keys, values)
+        setattr(self, part, types.SimpleNamespace(_v_deq_buf=values))
+        return out
+
+    monkeypatch.setattr(vonly_mod.VOnlyTurboQuantCache, "update_and_fetch", _fill_then_replace)
+    monkeypatch.setattr(vonly_mod.VOnlyTurboQuantCache, "state", _filled_vonly_state())
+    with pytest.raises(
+        MethodUnavailableError, match=f"cannot read.*'state'.*{TURBOQUANT_PINNED_COMMIT}"
+    ):
+        TurboQuantVOnlyKVMethod(v_bits=4).probe_capability([KVCache()])
+
+
+def _serve_vonly_state(monkeypatch, arrange):
+    """Install the fake port with ``state`` = ``arrange(k, v, packed, norms)`` of its stored tokens."""
+    install_fake_port(monkeypatch)
+    import turboquant_mlx.v_only_cache as vonly_mod
+
+    def _state(self):
+        n = self._k_cache.offset
+        k, v = self._k_cache.keys[..., :n, :], self._k_cache.values[..., :n, :]
+        return arrange(k, v, *self._v_tq.state)
+
+    monkeypatch.setattr(vonly_mod.VOnlyTurboQuantCache, "state", property(_state))
+
+
+@pytest.mark.parametrize(
+    "arrange",
+    [
+        pytest.param(lambda k, v, packed, norms: [], id="empty"),
+        pytest.param(lambda k, v, packed, norms: [v, packed, norms], id="k-missing"),
+        pytest.param(lambda k, v, packed, norms: [k, v, v, packed, norms], id="one-extra-array"),
+        pytest.param(lambda k, v, packed, norms: [packed, norms, k, v], id="packed-v-first"),
+        pytest.param(
+            lambda k, v, packed, norms: [k, v, packed[..., :7, :], norms],
+            id="packed-v-one-token-short",
+        ),
+        pytest.param(
+            lambda k, v, packed, norms: [k, v, packed, norms.astype(mx.float16)],
+            id="norms-in-fp16",
+        ),
+    ],
+)
+def test_vonly_behavioural_contract_refuses_a_wrong_state(monkeypatch, arrange):
+    """Bug: only the two inner parts are checked, so a port whose own ``state`` is wrong passes;
+    evaluating that ``state`` is what materialises a converted prefix. Both parts are intact here."""
+    _serve_vonly_state(monkeypatch, arrange)
+    with pytest.raises(
+        MethodUnavailableError, match=f"`state` does not hold.*{TURBOQUANT_PINNED_COMMIT}"
+    ):
+        TurboQuantVOnlyKVMethod(v_bits=4).probe_capability([KVCache()])
+
+
+@pytest.mark.parametrize(
+    "arrange",
+    [
+        pytest.param(lambda k, v, packed, norms: [v, k, packed, norms], id="k-and-v-swapped"),
+        pytest.param(lambda k, v, packed, norms: [v, v, packed, norms], id="v-in-both-places"),
+        pytest.param(lambda k, v, packed, norms: [k, k, packed, norms], id="k-in-both-places"),
+    ],
+)
+def test_vonly_behavioural_contract_refuses_k_and_v_out_of_place(monkeypatch, arrange):
+    """Bug: the first two arrays are checked by count only, or the probe feeds the same K and V,
+    so a ``state`` with K or V in the wrong place passes. Shapes and dtypes are right here."""
+    _serve_vonly_state(monkeypatch, arrange)
+    with pytest.raises(
+        MethodUnavailableError, match=f"`state` does not hold.*{TURBOQUANT_PINNED_COMMIT}"
+    ):
+        TurboQuantVOnlyKVMethod(v_bits=4).probe_capability([KVCache()])
+
+
+def test_vonly_behavioural_contract_catches_wrong_stored_bytes(monkeypatch):
+    """Bug: the byte comparison is dropped, so a port that stores K as fp32 passes on its offset.
+
+    By hand, 8 tokens, 1 head, 64 wide: K 64*4 + V 64*2 + packed V and norm 36 = 420 B, so 3360;
+    the pinned port stores K as fp16: 292 B, so 2336.
+    """
+    install_fake_port(monkeypatch)
+    import turboquant_mlx.v_only_cache as vonly_mod
+
+    def _store_fp32_keys(self, keys, values):
+        self._k_cache.update_and_fetch(keys.astype(mx.float32), values)
+        self._v_tq.store(values)
+        self._offset_value += keys.shape[2]
+        return keys, values
+
+    monkeypatch.setattr(vonly_mod.VOnlyTurboQuantCache, "update_and_fetch", _store_fp32_keys)
+    with pytest.raises(MethodUnavailableError, match="stored bytes 3360 != 2336"):
+        TurboQuantVOnlyKVMethod(v_bits=4).probe_capability([KVCache()])
+
+
 def test_vonly_probe_capability_rejects_non_plain_kvcache(monkeypatch):
     install_fake_port(monkeypatch)
     with pytest.raises(CacheNotQuantizableError, match="RotatingKVCache"):
@@ -841,10 +1086,10 @@ def test_vonly_probe_capability_passes_on_plain_kvcache(monkeypatch):
 def test_vonly_cache_cls_survives_a_state_property_that_raises_when_empty(monkeypatch):
     """Reds if the required-attrs guard checks hasattr(instance, attr) instead of the class.
 
-    The real port's VOnlyTurboQuantCache.state is a property that raises AttributeError on a
-    fresh/empty instance (it dereferences an inner KVCache's .keys.shape while keys is still
+    With mlx-lm 0.31.3 the real port's VOnlyTurboQuantCache.state is a property that raises
+    AttributeError on a fresh/empty instance (it dereferences an inner KVCache's .keys.shape while keys is still
     None). hasattr(instance, "state") silently swallows that AttributeError and misreports the
-    genuine port as missing the attribute (task-6 F1: this is exactly what happened against the
+    genuine port as missing the attribute (this is exactly what happened against the
     real pinned port). The fake VOnly cache mimics this raising-when-empty shape by default.
     """
     install_fake_port(monkeypatch)

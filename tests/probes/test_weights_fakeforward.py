@@ -1,9 +1,11 @@
 """Offline fake-forward tests for the weight-quant probe (no real model load)."""
 
+import decimal
 import json
 import math
 
 import mlx.core as mx
+import numpy as np
 import pytest
 
 # Bound here, at collection, so these tests can run the real one: a fixture replaces the
@@ -293,7 +295,8 @@ def test_preflight_skips_when_size_unknown(monkeypatch):
 
 
 def _corpus(n_chunks: int, chunk_len: int = 4) -> Corpus:
-    chunks = tuple(mx.arange(chunk_len) for _ in range(n_chunks))
+    # Token ids stay below the fake models' vocabulary of 3: a target of 3 reads past the logits.
+    chunks = tuple(mx.arange(chunk_len) % 3 for _ in range(n_chunks))
     prov = CorpusProvenance(
         "x", "test", "org/m-bf16", chunk_len, chunk_len, "none", "drop", "raw", chunk_len * n_chunks
     )
@@ -516,7 +519,7 @@ def test_preflight_skips_when_working_set_zero(monkeypatch):
 def test_measure_weight_rejects_single_token_chunk():
     bad = Corpus(
         chunks=(mx.array([0, 1]), mx.array([2])),
-        provenance=CorpusProvenance("x", "t", "t", 1, 1, "none", "drop", "raw", 3),
+        provenance=CorpusProvenance("x", "t", "t", 2, 2, "none", "drop", "raw", 3),
     )
     with pytest.raises(CorpusError, match="at least 2 tokens"):
         measure_weight_fidelity("quant", "ref", corpus=bad)
@@ -649,7 +652,7 @@ def test_uncached_pair_is_preflighted_from_hub_metadata(monkeypatch):
 
 def test_preflight_counts_logits_working_set(monkeypatch):
     """Bug: the pair fits on weights alone but not once the per-chunk paired logits
-    (512 x 262144 vocab, ~3.5 GiB) are added; the weight-only check lets it through."""
+    (512 x 262144 vocab, ~5.0 GiB) are added; the weight-only check lets it through."""
     from mlx_quant_fidelity.probes import weights as w
     from mlx_quant_fidelity.probes.kv import _paired_logits_bytes
 
@@ -1225,3 +1228,194 @@ def test_measure_weight_walks_the_quant_model_leaves_once(monkeypatch):
     assert report.quant_geometry == ((4, 64, 1),)
     assert report.quant_bits_per_weight == 4.5
     assert quant.walks == 1
+
+
+def _weight_refusal(monkeypatch, window, *, reference, quant):
+    """The refusal text for a pair of that size on a 32 GB machine; None when it is let past."""
+    from mlx_quant_fidelity.probes import weights as w
+
+    calls: list[str] = []
+    _patch_loads(monkeypatch, 0, 1, calls=calls)
+    sizes = {"ref": reference, "quant": quant}
+    monkeypatch.setattr(w, "_resolve_weight_bytes", lambda repo, _revision: sizes[repo])
+    configs = {
+        "ref": {"model_type": "llama", "vocab_size": 128_256},
+        "quant": {"model_type": "llama", "vocab_size": 128_256, "quantization": {"bits": 4}},
+    }
+    monkeypatch.setattr(
+        w, "preload_check", lambda repo, _revision, **_: PreloadResult(configs[repo], None)
+    )
+
+    class _PastThePreflightError(Exception):
+        pass
+
+    def _caps():
+        raise _PastThePreflightError
+
+    monkeypatch.setattr(w, "install_memory_caps", _caps)
+    prov = CorpusProvenance("x", "test", "t", window, window, "none", "drop", "raw", 4)
+    try:
+        measure_weight_fidelity("quant", "ref", corpus=Corpus((mx.arange(4),), prov))
+    except InsufficientMemoryError as refusal:
+        return str(refusal)
+    except _PastThePreflightError:
+        return None
+    raise AssertionError("the run passed the pre-flight and installed no caps")
+
+
+def test_weight_refusal_names_the_longest_window_that_fits(monkeypatch):
+    """Bug: the text says "a smaller window" without saying which, or names a flag this command
+    lacks. Room 26,800,603,136 - 2,147,483,648 - 23 * 10**9 = 1,653,119,488 bytes over
+    10 * 128,256 * 4 = 5,130,240 a position: 322 positions, 323 tokens."""
+    pair = {"reference": 16 * 10**9, "quant": 7 * 10**9}
+    assert _weight_refusal(monkeypatch, 512, **pair) == (
+        "reference (16.0 GB) + quant (7.0 GB) + per-chunk logits working set (2.6 GB) + headroom "
+        "exceed the device working set (26.8 GB); the longest window that fits is 323 tokens "
+        "(from Python, pass a corpus built with that chunk_length); or use smaller models or a "
+        "larger machine."
+    )
+    assert _weight_refusal(monkeypatch, 323, **pair) is None
+    assert _weight_refusal(monkeypatch, 324, **pair) is not None
+    # Room for exactly 322 positions (1,651,937,280 bytes) still takes 323 tokens.
+    exact = {**pair, "quant": 7_001_182_208}
+    assert "fits is 323 tokens" in _weight_refusal(monkeypatch, 512, **exact)
+    assert _weight_refusal(monkeypatch, 323, **exact) is None
+
+
+def test_weight_refusal_says_when_the_models_alone_are_too_large(monkeypatch):
+    """Bug: a shorter window is advised for a pair that no window can fit."""
+    message = _weight_refusal(monkeypatch, 512, reference=20 * 10**9, quant=7 * 10**9)
+    assert message.endswith(
+        "exceed the device working set (26.8 GB); the two models alone are too large: use smaller "
+        "models or a larger machine."
+    )
+
+
+def test_weight_refusal_says_when_the_memory_left_is_too_small(monkeypatch):
+    """Bug: the text calls the models too large although they fit. On this machine
+    26,800,603,136 - 2,147,483,648 = 24,653,119,488 bytes take the models; the pair leaves
+    1,000,000 of them and the shortest window, two tokens, needs one position of 5,130,240."""
+    message = _weight_refusal(monkeypatch, 512, reference=16 * 10**9, quant=8_652_119_488)
+    assert message == (
+        "reference (16.0 GB) + quant (8.7 GB) + per-chunk logits working set (2.6 GB) + headroom "
+        "exceed the device working set (26.8 GB); the memory left beside the two models is too "
+        "small for even the shortest window: use smaller models or a larger machine."
+    )
+
+
+@pytest.mark.parametrize(
+    ("left", "reason"),
+    [
+        (-1, "the two models alone are too large: use"),
+        (0, "the memory left beside the two models is too small for even the shortest window: use"),
+        (5_130_239, "the memory left beside the two models is too small for even the shortest"),
+        (5_130_240, "the longest window that fits is 2 tokens"),
+    ],
+)
+def test_weight_refusal_gives_the_reason_that_holds(monkeypatch, left, reason):
+    """Bug: the line between the reasons is off by one byte, or drawn at the shortest window's
+    5,130,240 bytes instead of at the models' own size."""
+    message = _weight_refusal(monkeypatch, 512, reference=16 * 10**9, quant=8_653_119_488 - left)
+    assert f"(26.8 GB); {reason}" in message
+
+
+def test_preflight_blames_no_model_size_without_a_vocabulary():
+    """Bug: models that fit are called too large when no vocabulary says which window fits."""
+    with pytest.raises(InsufficientMemoryError) as refusal:
+        _preflight_memory(
+            quant_bytes=8_652_119_488, reference_bytes=16 * 10**9, logits_bytes=1_000_001
+        )
+    assert str(refusal.value).endswith("(26.8 GB); use smaller models or a larger machine.")
+
+
+def _declared(declared, *lengths):
+    """A corpus of chunks of those lengths whose provenance declares ``declared``."""
+    chunks = tuple(mx.arange(length) % 3 for length in lengths)
+    prov = CorpusProvenance(
+        "x", "test", "org/m", declared, declared, "none", "keep", "raw", sum(lengths)
+    )
+    return Corpus(chunks=chunks, provenance=prov)
+
+
+def test_weight_probe_refuses_a_chunk_longer_than_declared(monkeypatch):
+    """Bug: the memory check counts the declared 4 tokens and the run scores chunks of 6."""
+    calls: list[str] = []
+    _patch_loads(monkeypatch, 0, 1, calls=calls)
+    with pytest.raises(CorpusError) as refusal:
+        measure_weight_fidelity("quant", "ref", corpus=_declared(4, 4, 6, 5))
+    assert str(refusal.value) == (
+        "the longest corpus chunk to score has 6 tokens, but corpus.provenance.chunk_length "
+        "declares 4. The memory check counts the declared length: declare 6, or pass shorter "
+        "chunks."
+    )
+    assert calls == []  # no caps, no load, so no model that could run a forward
+
+
+def test_weight_probe_checks_the_declared_length_before_the_memory(monkeypatch):
+    """Bug: the refusal comes after the memory check. Two models of 20 GB are over it as well."""
+    calls: list[str] = []
+    _patch_loads(monkeypatch, 0, 1, calls=calls, sizes=20 * 10**9)
+    with pytest.raises(CorpusError, match=r"has 5 tokens, but .* declares 4\."):
+        measure_weight_fidelity("quant", "ref", corpus=_declared(4, 5))
+    assert calls == []
+
+
+def test_weight_probe_checks_the_declared_length_before_any_fetch(monkeypatch):
+    """Bug: both configs are fetched before the corpus is refused."""
+    from mlx_quant_fidelity.probes import weights as w
+
+    def _fetch(*_args, **_kwargs):
+        raise RuntimeError("past the corpus checks")
+
+    monkeypatch.setattr(w, "preload_check", _fetch)
+    with pytest.raises(CorpusError, match=r"has 5 tokens, but .* declares 4\."):
+        measure_weight_fidelity("quant", "ref", corpus=_declared(4, 4, 5), max_chunks=2)
+    with pytest.raises(RuntimeError, match="past the corpus checks"):
+        measure_weight_fidelity("quant", "ref", corpus=_declared(4, 4, 5), max_chunks=1)
+
+
+@pytest.mark.parametrize(
+    ("declared", "advice"),
+    [
+        (None, "declare the length of the longest chunk to score"),
+        (decimal.Decimal("NaN"), "declare a whole number"),
+    ],
+)
+def test_weight_probe_refuses_an_unusable_length_before_any_fetch(monkeypatch, declared, advice):
+    """Bug: a missing length is found only after both configs are fetched, as a TypeError, and a
+    NaN raises InvalidOperation."""
+    from mlx_quant_fidelity.probes import weights as w
+
+    def _fetch(*_args, **_kwargs):
+        raise RuntimeError("past the corpus checks")
+
+    monkeypatch.setattr(w, "preload_check", _fetch)
+    with pytest.raises(CorpusError, match=advice):
+        measure_weight_fidelity("quant", "ref", corpus=_declared(declared, 5))
+
+
+def test_weight_preflight_counts_a_numpy_length_without_overflow(monkeypatch):
+    """Bug: 10 * 4095 * 128,256 * 4 = 21,008,332,800 bytes wrap round to a negative int32, and
+    the pair is let past. Without them 8 GB of models fit."""
+    message = _weight_refusal(monkeypatch, np.int32(4096), reference=6 * 10**9, quant=2 * 10**9)
+    assert message is not None
+    assert "per-chunk logits working set (21.0 GB)" in message
+
+
+@pytest.mark.parametrize(
+    ("corpus", "max_chunks", "scored"),
+    [
+        pytest.param(_declared(4, 4, 4), None, 2, id="exactly-the-declared-length"),
+        pytest.param(_declared(4, 4, 3), None, 2, id="shorter-last-chunk"),
+        pytest.param(_declared(4, 4, 5), 1, 1, id="longer-chunk-left-out"),
+    ],
+)
+def test_weight_probe_accepts_chunks_up_to_the_declared_length(
+    monkeypatch, corpus, max_chunks, scored
+):
+    """Bug: the comparison is off by one, asks for equal lengths, or reads chunks that
+    max_chunks leaves out."""
+    calls: list[str] = []
+    _patch_loads(monkeypatch, 0, 1, calls=calls)
+    report = measure_weight_fidelity("quant", "ref", corpus=corpus, max_chunks=max_chunks)
+    assert report.n_chunks == scored

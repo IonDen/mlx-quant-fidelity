@@ -1,0 +1,680 @@
+{
+  "mlx": "0.32.5",
+  "mlx_lm": "0.32.2",
+  "machine": "Apple M1 Max, 32 GB",
+  "macos": "27.3",
+  "date": "2026-12-25",
+  "source": {
+    "commit": "3fed851da45fc5df7b6d1550a2412cc940e85688",
+    "dirty": true,
+    "dirty_files": [
+      "CHANGELOG.md",
+      "README.md",
+      "ROADMAP.md",
+      "docs/cli-reference.md",
+      "docs/measurement-principles.md",
+      "src/mlx_quant_fidelity/probes/kv.py",
+      "src/mlx_quant_fidelity/probes/weights.py",
+      "tests/probes/test_kv_fakeforward.py",
+      "tests/probes/test_kv_gate_widths.py",
+      "tests/probes/test_weights_fakeforward.py",
+      "scripts/measure_scoring_peak.py",
+      "tests/test_scoring_peak_records.py"
+    ]
+  },
+  "seed": 7,
+  "sizes": [
+    "64x32000",
+    "511x15000"
+  ],
+  "repeats": 40,
+  "mlx_buffer_cache_limit_bytes": 0,
+  "unit": "one [window - 1, vocabulary] float32 array",
+  "same_results_bit_for_bit": true,
+  "highest": {
+    "earlier": 26.501,
+    "present": 8.486
+  },
+  "rows": [
+    {
+      "stand_in": "random arrays",
+      "lane": "stress",
+      "size": "64x32000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 13.25,
+        "median": 13.25,
+        "highest": 13.25
+      },
+      "present": {
+        "lowest": 8.25,
+        "median": 8.25,
+        "highest": 8.25
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "stress",
+      "size": "64x32000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 13.25,
+        "median": 13.5,
+        "highest": 26.501
+      },
+      "present": {
+        "lowest": 8.25,
+        "median": 8.25,
+        "highest": 8.25
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "stress --control",
+      "size": "64x32000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 13.25,
+        "median": 13.25,
+        "highest": 20.001
+      },
+      "present": {
+        "lowest": 8.25,
+        "median": 8.25,
+        "highest": 8.25
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "stress --control",
+      "size": "64x32000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 13.251,
+        "median": 13.251,
+        "highest": 21.251
+      },
+      "present": {
+        "lowest": 8.25,
+        "median": 8.25,
+        "highest": 8.25
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "deployment",
+      "size": "64x32000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 12.096,
+        "median": 12.096,
+        "highest": 12.096
+      },
+      "present": {
+        "lowest": 7.658,
+        "median": 7.658,
+        "highest": 8.158
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "deployment",
+      "size": "64x32000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 12.097,
+        "median": 12.097,
+        "highest": 14.096
+      },
+      "present": {
+        "lowest": 7.658,
+        "median": 7.658,
+        "highest": 7.658
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "deployment --control",
+      "size": "64x32000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 12.096,
+        "median": 12.096,
+        "highest": 16.04
+      },
+      "present": {
+        "lowest": 7.658,
+        "median": 7.658,
+        "highest": 7.658
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "deployment --control",
+      "size": "64x32000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 12.097,
+        "median": 12.097,
+        "highest": 19.249
+      },
+      "present": {
+        "lowest": 7.658,
+        "median": 7.658,
+        "highest": 7.658
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "weights",
+      "size": "64x32000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 13.25,
+        "median": 13.25,
+        "highest": 13.25
+      },
+      "present": {
+        "lowest": 8.25,
+        "median": 8.25,
+        "highest": 8.25
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "weights",
+      "size": "64x32000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 13.25,
+        "median": 13.25,
+        "highest": 21.751
+      },
+      "present": {
+        "lowest": 8.25,
+        "median": 8.25,
+        "highest": 8.25
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "stress",
+      "size": "64x32000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 13.332,
+        "median": 13.332,
+        "highest": 13.443
+      },
+      "present": {
+        "lowest": 8.353,
+        "median": 8.414,
+        "highest": 8.44
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "stress",
+      "size": "64x32000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 13.332,
+        "median": 13.332,
+        "highest": 13.443
+      },
+      "present": {
+        "lowest": 8.405,
+        "median": 8.432,
+        "highest": 8.438
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "stress --control",
+      "size": "64x32000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 13.353,
+        "median": 13.353,
+        "highest": 13.443
+      },
+      "present": {
+        "lowest": 8.353,
+        "median": 8.416,
+        "highest": 8.436
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "stress --control",
+      "size": "64x32000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 13.353,
+        "median": 13.353,
+        "highest": 13.428
+      },
+      "present": {
+        "lowest": 8.371,
+        "median": 8.432,
+        "highest": 8.442
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "deployment",
+      "size": "64x32000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 11.958,
+        "median": 12.2,
+        "highest": 12.206
+      },
+      "present": {
+        "lowest": 7.768,
+        "median": 7.768,
+        "highest": 7.768
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "deployment",
+      "size": "64x32000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 12.181,
+        "median": 12.204,
+        "highest": 12.206
+      },
+      "present": {
+        "lowest": 7.768,
+        "median": 7.768,
+        "highest": 7.768
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "deployment --control",
+      "size": "64x32000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 11.927,
+        "median": 12.2,
+        "highest": 12.206
+      },
+      "present": {
+        "lowest": 7.769,
+        "median": 7.769,
+        "highest": 7.769
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "deployment --control",
+      "size": "64x32000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 12.175,
+        "median": 12.204,
+        "highest": 12.206
+      },
+      "present": {
+        "lowest": 7.769,
+        "median": 7.769,
+        "highest": 7.769
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "weights",
+      "size": "64x32000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 13.254,
+        "median": 13.254,
+        "highest": 13.409
+      },
+      "present": {
+        "lowest": 8.254,
+        "median": 8.384,
+        "highest": 8.413
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "weights",
+      "size": "64x32000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 13.254,
+        "median": 13.402,
+        "highest": 13.413
+      },
+      "present": {
+        "lowest": 8.376,
+        "median": 8.413,
+        "highest": 8.415
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "stress",
+      "size": "511x15000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 10.004,
+        "median": 10.254,
+        "highest": 11.004
+      },
+      "present": {
+        "lowest": 8.003,
+        "median": 8.253,
+        "highest": 8.253
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "stress",
+      "size": "511x15000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 10.254,
+        "median": 10.254,
+        "highest": 11.004
+      },
+      "present": {
+        "lowest": 8.253,
+        "median": 8.253,
+        "highest": 8.253
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "stress --control",
+      "size": "511x15000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 10.004,
+        "median": 10.254,
+        "highest": 11.004
+      },
+      "present": {
+        "lowest": 8.003,
+        "median": 8.253,
+        "highest": 8.253
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "stress --control",
+      "size": "511x15000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 10.254,
+        "median": 11.004,
+        "highest": 12.255
+      },
+      "present": {
+        "lowest": 8.253,
+        "median": 8.254,
+        "highest": 8.254
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "deployment",
+      "size": "511x15000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 8.987,
+        "median": 10.983,
+        "highest": 11.482
+      },
+      "present": {
+        "lowest": 7.739,
+        "median": 7.739,
+        "highest": 7.739
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "deployment",
+      "size": "511x15000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 10.983,
+        "median": 10.983,
+        "highest": 11.482
+      },
+      "present": {
+        "lowest": 7.739,
+        "median": 7.739,
+        "highest": 7.739
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "deployment --control",
+      "size": "511x15000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 9.236,
+        "median": 10.983,
+        "highest": 11.981
+      },
+      "present": {
+        "lowest": 7.739,
+        "median": 7.739,
+        "highest": 7.989
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "deployment --control",
+      "size": "511x15000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 9.236,
+        "median": 9.985,
+        "highest": 10.983
+      },
+      "present": {
+        "lowest": 7.739,
+        "median": 7.739,
+        "highest": 7.739
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "weights",
+      "size": "511x15000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 10.004,
+        "median": 10.254,
+        "highest": 11.004
+      },
+      "present": {
+        "lowest": 8.003,
+        "median": 8.253,
+        "highest": 8.253
+      }
+    },
+    {
+      "stand_in": "random arrays",
+      "lane": "weights",
+      "size": "511x15000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 10.254,
+        "median": 10.254,
+        "highest": 11.004
+      },
+      "present": {
+        "lowest": 8.253,
+        "median": 8.253,
+        "highest": 8.253
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "stress",
+      "size": "511x15000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 10.254,
+        "median": 13.264,
+        "highest": 13.404
+      },
+      "present": {
+        "lowest": 8.303,
+        "median": 8.354,
+        "highest": 8.416
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "stress",
+      "size": "511x15000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 10.254,
+        "median": 12.037,
+        "highest": 13.32
+      },
+      "present": {
+        "lowest": 8.303,
+        "median": 8.32,
+        "highest": 8.417
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "stress --control",
+      "size": "511x15000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 10.265,
+        "median": 10.265,
+        "highest": 13.382
+      },
+      "present": {
+        "lowest": 8.303,
+        "median": 8.303,
+        "highest": 8.421
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "stress --control",
+      "size": "511x15000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 10.265,
+        "median": 11.643,
+        "highest": 13.314
+      },
+      "present": {
+        "lowest": 8.303,
+        "median": 8.393,
+        "highest": 8.429
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "deployment",
+      "size": "511x15000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 9.248,
+        "median": 10.995,
+        "highest": 12.273
+      },
+      "present": {
+        "lowest": 7.755,
+        "median": 7.778,
+        "highest": 7.855
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "deployment",
+      "size": "511x15000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 10.001,
+        "median": 11.996,
+        "highest": 12.326
+      },
+      "present": {
+        "lowest": 7.755,
+        "median": 7.839,
+        "highest": 7.851
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "deployment --control",
+      "size": "511x15000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 9.248,
+        "median": 10.995,
+        "highest": 12.282
+      },
+      "present": {
+        "lowest": 7.824,
+        "median": 7.824,
+        "highest": 7.851
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "deployment --control",
+      "size": "511x15000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 9.248,
+        "median": 11.002,
+        "highest": 12.277
+      },
+      "present": {
+        "lowest": 7.825,
+        "median": 7.825,
+        "highest": 7.851
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "weights",
+      "size": "511x15000",
+      "chunks": 1,
+      "earlier": {
+        "lowest": 10.004,
+        "median": 11.624,
+        "highest": 13.146
+      },
+      "present": {
+        "lowest": 8.231,
+        "median": 8.477,
+        "highest": 8.485
+      }
+    },
+    {
+      "stand_in": "random Llama",
+      "lane": "weights",
+      "size": "511x15000",
+      "chunks": 3,
+      "earlier": {
+        "lowest": 11.004,
+        "median": 13.138,
+        "highest": 13.439
+      },
+      "present": {
+        "lowest": 8.481,
+        "median": 8.485,
+        "highest": 8.486
+      }
+    }
+  ]
+}

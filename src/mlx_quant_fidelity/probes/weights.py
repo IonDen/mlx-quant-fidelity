@@ -29,7 +29,13 @@ from mlx_quant_fidelity.probes._paired import (
     report_chunk_progress,
 )
 from mlx_quant_fidelity.probes._preload import load_checked, preload_check
-from mlx_quant_fidelity.probes.kv import MAX_CHUNK_LENGTH, _paired_logits_bytes
+from mlx_quant_fidelity.probes.kv import (
+    MAX_CHUNK_LENGTH,
+    _known_length,
+    _longest_window,
+    _paired_logits_bytes,
+    _require_declared_length,
+)
 from mlx_quant_fidelity.report import (
     METHOD_NOT_RECORDED_WARNING,  # re-exported: the standing caveat lives with the renderer
     WeightFidelityReport,
@@ -379,14 +385,18 @@ PREFLIGHT_SKIPPED_WARNING = (
 
 
 def _preflight_memory(
-    *, quant_bytes: int | None, reference_bytes: int | None, logits_bytes: int = 0
+    *,
+    quant_bytes: int | None,
+    reference_bytes: int | None,
+    logits_bytes: int = 0,
+    vocab: int = 0,
 ) -> str | None:
     """Raise InsufficientMemoryError if both models + logits working set + headroom exceed the device.
 
     Returns a warning string when either size is unknown (the check could not run, and the
     caller must surface that); None when the check ran and passed or the device reports no
     working set. The wired cap does NOT bound two live, un-evictable models, so this byte
-    check is the real guard.
+    check is the real guard. ``vocab`` lets a refusal name the longest window that fits.
     """
     if quant_bytes is None or reference_bytes is None:
         return PREFLIGHT_SKIPPED_WARNING
@@ -396,12 +406,27 @@ def _preflight_memory(
         return None
     if max_ws <= 0:
         return None
-    if quant_bytes + reference_bytes + logits_bytes + _PREFLIGHT_HEADROOM_BYTES > max_ws:
+    room = max_ws - _PREFLIGHT_HEADROOM_BYTES - quant_bytes - reference_bytes
+    if logits_bytes > room:
+        longest = _longest_window(lambda w: _paired_logits_bytes(w, vocab) <= room) if vocab else 0
+        advice = "use"
+        if room < 0:
+            advice = "the two models alone are too large: use"
+        elif vocab and not longest:
+            advice = (
+                "the memory left beside the two models is too small for even the shortest window: "
+                "use"
+            )
+        elif longest:
+            advice = (
+                f"the longest window that fits is {longest} tokens (from Python, pass a corpus "
+                "built with that chunk_length); or use"
+            )
         raise InsufficientMemoryError(
             f"reference ({reference_bytes / 1e9:.1f} GB) + quant ({quant_bytes / 1e9:.1f} GB) + "
             f"per-chunk logits working set ({logits_bytes / 1e9:.1f} GB) + headroom exceed the "
             f"device working set ({max_ws / 1e9:.1f} GB); "
-            "use smaller models, a smaller window, or a larger machine."
+            f"{advice} smaller models or a larger machine."
         )
     return None
 
@@ -411,13 +436,13 @@ def _score_weight_chunk(
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
     """One teacher-forced chunk: forward BOTH models on identical tokens (no cache), reduce.
 
-    Returns (kl, flips, ref_nll, quant_nll). The `[0]` strips the batch-of-1 axis: an mlx-lm
+    Returns (kl, flips, ref_nll, quant_nll). The `squeeze(0)` strips the batch-of-1 axis: an mlx-lm
     model returns a single [1, L-1, vocab] array (NOT a tuple, and NOT eval_ppl's batched shape).
     """
     inp = ids[None, :-1]
     targets = ids[1:]
-    ref_logits = ref_model(inp)[0].astype(mx.float32)  # type: ignore[operator]
-    quant_logits = quant_model(inp)[0].astype(mx.float32)  # type: ignore[operator]
+    ref_logits = ref_model(inp).squeeze(0).astype(mx.float32)  # type: ignore[operator]
+    quant_logits = quant_model(inp).squeeze(0).astype(mx.float32)  # type: ignore[operator]
     return _reduce_pair(ref_logits, quant_logits, targets)
 
 
@@ -437,7 +462,9 @@ def measure_weight_fidelity(
     Both models are scored teacher-forced on identical corpus tokens (no KV cache). The drift
     bundles quantized-matmul kernel numerics (the deployed model's real cost), with no
     quantized-attention confound. Raises ModelMismatchError (incomparable pair),
-    InsufficientMemoryError (pair too large for the device), ExactZeroError (identical repos).
+    InsufficientMemoryError (pair too large for the device), ExactZeroError (identical repos),
+    CorpusError (such as a chunk to score that is longer than the corpus declares, or a declared
+    length that is missing or not an integer).
 
     Args:
         quant_model_id: Local path or HF repo id of the quantized model (no inline ``@revision``
@@ -466,6 +493,10 @@ def measure_weight_fidelity(
         raise CorpusError(
             "every corpus chunk must have at least 2 tokens (one teacher-forced position)."
         )
+    window = _DEFAULT_WINDOW
+    if corpus is not None:
+        window = _known_length(corpus)
+        _require_declared_length(corpus, max_chunks)
     reference_checked = preload_check(
         reference_model_id, reference_revision, allow_custom_code=allow_custom_code
     )
@@ -479,7 +510,6 @@ def measure_weight_fidelity(
     # legacy quantization_config blocks); the post-load gate below is the authoritative re-check.
     _gate_configs(quant_config=quant_config_pre, reference_config=reference_config, pre_load=True)
 
-    window = corpus.provenance.chunk_length if corpus is not None else _DEFAULT_WINDOW
     if window > MAX_CHUNK_LENGTH:
         raise CorpusError(
             f"corpus.provenance.chunk_length={window} exceeds MAX_CHUNK_LENGTH="
@@ -496,7 +526,10 @@ def measure_weight_fidelity(
     vocab = _top_or_text(reference_config, "vocab_size")
     logits_bytes = _paired_logits_bytes(window, vocab) if isinstance(vocab, int) else 0
     pre_warning = _preflight_memory(
-        quant_bytes=quant_bytes, reference_bytes=reference_bytes, logits_bytes=logits_bytes
+        quant_bytes=quant_bytes,
+        reference_bytes=reference_bytes,
+        logits_bytes=logits_bytes,
+        vocab=vocab if isinstance(vocab, int) else 0,
     )
     caps_note = caps_warning(install_memory_caps())  # install before any model load
 

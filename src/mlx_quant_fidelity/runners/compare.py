@@ -28,9 +28,9 @@ from mlx_quant_fidelity.probes.kv import (
     MAX_CHUNK_LENGTH,
     _gate_layout_before_load,
     _kv_head_dim,
+    _kv_heads,
     _kv_layout,
     _loaded_args,
-    _model_arg,
     score_kv_config,
 )
 from mlx_quant_fidelity.probes.kv_methods import (
@@ -615,7 +615,8 @@ def kv_geometry_from_config(
     Honors ``text_config`` nesting (multimodal configs carry the language-model geometry
     there). Each field is read top-level first, ``text_config`` only when the top level lacks a
     positive integer for it, so a top-level value wins over a nested one. ``head_dim`` falls back to ``hidden_size // num_attention_heads`` when absent;
-    ``num_key_value_heads`` falls back to ``num_attention_heads`` (dense attention). A field
+    ``num_key_value_heads`` falls back to ``num_attention_heads`` (dense attention), and an
+    expanded MLA cache is counted at ``num_attention_heads`` whenever that is known. A field
     that can't be resolved to an int comes back ``None`` rather than raising — the caller
     decides what's fatal.
 
@@ -627,10 +628,12 @@ def kv_geometry_from_config(
     _get = _config_field_reader(config)
     n_layers = _get("num_hidden_layers")
     n_heads = _get("num_attention_heads")
-    n_kv_heads = _get("num_key_value_heads")
+    layout = _config_kv_layout(config)
+    n_kv_heads = layout.n_heads
+    if n_kv_heads is None:
+        n_kv_heads = _get("num_key_value_heads")
     if n_kv_heads is None:
         n_kv_heads = n_heads
-    layout = _config_kv_layout(config)
     if not layout.modelled:
         return n_layers, n_kv_heads, None
     if layout.k_dim is not None:
@@ -779,8 +782,8 @@ def _load_corpus_for_kv(
 
 
 _KV_COMPARE_GATE_REMEDY = (
-    "Lower --chunk-length (every stock row is ranked on its quantizer-only control lane, "
-    "which needs its own cache at this window)"
+    "every stock row is ranked on its quantizer-only control lane, "
+    "which needs its own cache at this window"
 )
 
 
@@ -790,8 +793,7 @@ def _kv_dims(model: object) -> tuple[int | None, int | None, int | None]:
 
     args = _loaded_args(model)
     n_layers = len(make_prompt_cache(model))
-    _nkv = _model_arg(args, "num_key_value_heads")
-    _kv = _nkv if _nkv is not None else _model_arg(args, "num_attention_heads")
+    _kv = _kv_heads(args, _kv_layout(model))
     n_kv_heads = _kv if isinstance(_kv, int) else None
     head_dim = _kv_head_dim(model)
     return n_layers, n_kv_heads, head_dim

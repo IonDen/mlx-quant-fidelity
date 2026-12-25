@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 import mlx.core as mx
+from mlx.utils import tree_map
 
 from mlx_quant_fidelity.costs import KVLayout, kv_bytes_per_token
 from mlx_quant_fidelity.errors import (
@@ -42,7 +43,7 @@ def packed_width_mismatch(head_dim: int, bits: int) -> bool:
     The cache pre-allocates packed buffers of width ``head_dim // (32 // bits)``
     (el_per_int truncation, mlx-lm models/cache.py) while ``mx.quantize`` packs to
     ``head_dim * bits // 32``; a first append with mismatched widths dies in
-    broadcast_shapes. Affects bits=6 at e.g. head_dim=128 on mlx-lm 0.31.x.
+    broadcast_shapes. Affects bits=6 at e.g. head_dim=128 (mlx-lm 0.31.3 and 0.32.2).
     """
     return head_dim // (32 // bits) != head_dim * bits // 32
 
@@ -150,7 +151,7 @@ class KVCacheMethod(Protocol):
         ...
 
     def measured_bytes(self, cache: list[object]) -> int:
-        """Bytes of the STORED tokens in a filled cache list (trimmed state, never ``.nbytes``)."""
+        """Bytes of the stored tokens in a filled cache list, without unused buffer space (never ``.nbytes``)."""
         ...
 
     def provenance(self) -> dict[str, str]:
@@ -201,19 +202,51 @@ def _require_plain_kv_cache(cache: list[object], who: str) -> None:
             )
 
 
+def _stored_keys_values(layer: object) -> tuple[object, object] | None:
+    """Keys and values of an mlx-lm cache, cut to the tokens it really holds.
+
+    mlx-lm allocates its buffers in steps of 256 tokens, and whether ``state`` includes the unused
+    tail depends on the mlx-lm release, so this reads ``keys``, ``values`` and ``offset`` instead.
+    Each side is one array, or a (codes, scales, biases) triple for a quantized cache. An empty
+    cache gives ``((), ())``.
+
+    Returns ``None`` for a class that defines its own ``state``: its layout is not known here.
+    """
+    from mlx_lm.models.cache import ChunkedKVCache, KVCache, QuantizedKVCache
+
+    state = getattr(type(layer), "state", None)
+    if not any(state is cls.state for cls in (KVCache, QuantizedKVCache, ChunkedKVCache)):
+        return None
+    if layer.keys is None:  # type: ignore[attr-defined]
+        return (), ()
+    # A chunked cache drops tokens from the front and keeps counting them in `offset`.
+    stored = layer.offset - getattr(layer, "start_position", 0)  # type: ignore[attr-defined]
+    keys, values = tree_map(
+        lambda a: a[..., :stored, :],
+        (layer.keys, layer.values),  # type: ignore[attr-defined]
+    )
+    return keys, values
+
+
 def _replay_prefix(
     fp_cache: list[object], factory: Callable[[], object], *, trim: bool
 ) -> list[object]:
     """Replay each layer's stored full-precision prefix through a fresh cache from ``factory``.
 
-    ``KVCache.state`` is sliced to ``offset`` (never the step-padded buffer). ``trim`` drops the
-    dequantized working buffers a port retains after ``update_and_fetch``. One batched eval for
-    all layers, so the returned caches hold evaluated state (the seam's ``convert_prefix``
-    contract).
+    Only the stored tokens are replayed, never the unused tail of the layer's buffer. ``trim``
+    drops the dequantized working buffers a port retains after ``update_and_fetch``. One batched
+    eval for all layers, so the returned caches hold evaluated state (the seam's
+    ``convert_prefix`` contract).
     """
     out: list[object] = []
     for layer in fp_cache:
-        k, v = layer.state  # type: ignore[attr-defined]
+        stored = _stored_keys_values(layer)
+        if stored is None:
+            raise CacheNotQuantizableError(
+                f"cannot read the stored prefix of cache layer {type(layer).__name__}: "
+                "it is not a plain mlx-lm KVCache."
+            )
+        k, v = stored
         new = factory()
         new.update_and_fetch(k, v)  # type: ignore[attr-defined]
         if trim:
@@ -236,14 +269,37 @@ def _iter_arrays(obj: object) -> Iterator[mx.array]:
 
 
 def stored_state_bytes(cache: list[object]) -> int:
-    """Sum the bytes of every array in each layer's ``state`` (the trimmed stored tokens).
+    """Sum the bytes of the tokens each layer really holds.
+
+    mlx-lm's ``KVCache``, ``QuantizedKVCache``, ``ChunkedKVCache`` and ``RotatingKVCache`` are
+    counted from their keys and values, cut to the stored tokens; a ``CacheList`` is counted
+    through its inner caches. Any other cache is counted exactly as its ``state`` returns it, so
+    that ``state`` must hold stored tokens only.
 
     Never use a cache's own ``.nbytes``: mlx-lm's ``QuantizedKVCache.nbytes`` sums the
-    step-256 padded buffers, TurboQuant's trims to ``offset`` — the two disagree by up to
-    2x at windows that are not a multiple of 256. ``state`` slices to ``offset`` on both.
-    ``nbytes`` is shape metadata, so this forces no evaluation.
+    step-256 padded buffers, TurboQuant's trims to ``offset`` — the two can disagree widely at
+    windows that are not a multiple of 256. An array's ``nbytes`` is shape metadata, so this
+    forces no evaluation.
     """
-    return sum(int(a.nbytes) for layer in cache for a in _iter_arrays(layer.state))  # type: ignore[attr-defined, misc]
+    from mlx_lm.models.cache import CacheList, RotatingKVCache
+
+    total = 0
+    for layer in cache:
+        state = getattr(type(layer), "state", None)
+        if state is CacheList.state:
+            total += stored_state_bytes(list(layer.caches))  # type: ignore[attr-defined]
+            continue
+        if state is RotatingKVCache.state:
+            # Counted here only: a rotated window is out of token order, so it must not be replayed.
+            if layer.keys is not None:  # type: ignore[attr-defined]
+                held = min(layer.offset, layer.keys.shape[2])  # type: ignore[attr-defined]
+                for side in (layer.keys, layer.values):  # type: ignore[attr-defined]
+                    total += int(side[..., :held, :].nbytes)
+            continue
+        stored = _stored_keys_values(layer)
+        arrays = layer.state if stored is None else stored  # type: ignore[attr-defined]
+        total += sum(int(a.nbytes) for a in _iter_arrays(arrays))
+    return total
 
 
 @contextmanager
@@ -1007,7 +1063,7 @@ class TurboQuantKVMethod:
     def convert_prefix(self, fp_cache: list[object]) -> list[object]:
         """Replay each layer's stored full-precision prefix through a fresh cache, then trim.
 
-        ``KVCache.state`` is sliced to ``offset`` (never the step-padded buffer). ``trim(0)`` drops
+        Only the stored tokens are replayed, never the unused tail of the buffer. ``trim(0)`` drops
         the dequantized working buffers the port retains after ``update_and_fetch`` (otherwise a
         step-padded fp16 copy of the prefix stays resident per layer and short segments take a
         different, fp16-output kernel). One batched eval for all layers, as kv.py does.
@@ -1175,11 +1231,11 @@ class TurboQuantVOnlyKVMethod:
             raise MethodUnavailableError(
                 f"turboquant_mlx has no __version__; expected the port at {TURBOQUANT_PINNED_COMMIT}."
             )
-        # Class-level (descriptor) presence, not instance-level: on the real port,
+        # Class-level (descriptor) presence, not instance-level: with mlx-lm 0.31.3,
         # VOnlyTurboQuantCache.state is a property that RAISES on a fresh/empty instance (it
-        # dereferences an inner plain KVCache's `.keys.shape` while `keys` is still None before
-        # the first update_and_fetch). hasattr(instance, attr) swallows that AttributeError as
-        # "attribute absent" and misreports the genuine port as missing `state` (task-6 F1).
+        # reads the inner plain KVCache's `state`, which dereferences `.keys.shape` while `keys`
+        # is still None before the first update_and_fetch). hasattr(instance, attr) swallows that
+        # AttributeError as "attribute absent" and misreports the genuine port as missing `state`.
         # hasattr(cls, attr) reads the property descriptor off the class without invoking its
         # getter, so it survives a raising property. Behavioral verification of the FILLED
         # cache still happens below, via the 8-token probe (which fills before reading state).
@@ -1217,24 +1273,52 @@ class TurboQuantVOnlyKVMethod:
             # fp16 assumption (a real forward's activation dtype) only holds if the contract
             # probe itself feeds fp16 -- an fp32 probe silently doubles that portion of the
             # stored bytes and desyncs from the analytic formula below.
-            fp16_zeros = mx.zeros((1, 1, 8, 64), dtype=mx.float16)
-            probe.update_and_fetch(fp16_zeros, fp16_zeros)  # type: ignore[attr-defined]
+            # K and V differ, so a `state` with either in the wrong place is seen below.
+            keys = mx.full((1, 1, 8, 64), 1.0, dtype=mx.float16)
+            values = mx.full((1, 1, 8, 64), 2.0, dtype=mx.float16)
+            probe.update_and_fetch(keys, values)  # type: ignore[attr-defined]
             mx.eval(probe.state)  # type: ignore[attr-defined]
         except Exception as exc:
             raise MethodUnavailableError(
                 f"VOnlyTurboQuantCache failed to execute its kernels: {exc}; expected the port at "
                 f"{TURBOQUANT_PINNED_COMMIT}."
             ) from exc
+        for part in ("_k_cache", "_v_tq"):
+            if getattr(probe, part, None) is None:
+                raise MethodUnavailableError(
+                    f"VOnlyTurboQuantCache has no {part} after update_and_fetch; "
+                    f"expected the port at {TURBOQUANT_PINNED_COMMIT}."
+                )
+        k_cache, v_tq = probe._k_cache, probe._v_tq  # type: ignore[attr-defined]
+        try:
+            arrays = list(_iter_arrays(probe.state))  # type: ignore[attr-defined]
+            filled = [(a.shape, a.dtype) for a in arrays]
+            packed_v = [(a.shape, a.dtype) for a in _iter_arrays(v_tq.state)]
+            got_bytes = self.measured_bytes([probe])
+            kv_in_place = all(
+                mx.array_equal(a[..., :8, :], side[..., :8, :])
+                for a, side in zip(arrays, (k_cache.keys, k_cache.values), strict=False)
+            )
+        except Exception as exc:
+            raise MethodUnavailableError(
+                f"cannot read what VOnlyTurboQuantCache stored after update_and_fetch: {exc}; "
+                f"expected the port at {TURBOQUANT_PINNED_COMMIT}."
+            ) from exc
+        # Arrays only, and no byte count: the K part of `state` is mlx-lm's own, which on 0.32.2
+        # also holds the offset as an int and pads K and V to 256 tokens.
+        if len(filled) != 4 or not kv_in_place or filled[-2:] != packed_v:
+            raise MethodUnavailableError(
+                "VOnlyTurboQuantCache `state` does not hold K, V, packed V and norms after "
+                f"update_and_fetch (got {filled}); expected the port at {TURBOQUANT_PINNED_COMMIT}."
+            )
         expected = self.bytes_per_token(n_layers=1, n_kv_heads=1, head_dim=64) * 8
         got_offset = getattr(probe, "offset", None)
-        got_bytes = stored_state_bytes([probe])
         if got_offset != 8 or got_bytes != expected:
             raise MethodUnavailableError(
                 f"VOnlyTurboQuantCache behaviour differs from the pinned port (offset {got_offset} "
                 f"!= 8 or stored bytes {got_bytes} != {expected}); expected {TURBOQUANT_PINNED_COMMIT}."
             )
-        v_tq = getattr(probe, "_v_tq", None)
-        if v_tq is None or getattr(v_tq, "_v_deq_buf", None) is None:
+        if getattr(v_tq, "_v_deq_buf", None) is None:
             raise MethodUnavailableError(
                 "VOnlyTurboQuantCache has no populated _v_tq._v_deq_buf after update_and_fetch; "
                 f"expected the port at {TURBOQUANT_PINNED_COMMIT}."
@@ -1254,7 +1338,7 @@ class TurboQuantVOnlyKVMethod:
     def convert_prefix(self, fp_cache: list[object]) -> list[object]:
         """Replay each layer's stored full-precision prefix through a fresh V-only cache, then trim.
 
-        ``KVCache.state`` is sliced to ``offset`` (never the step-padded buffer). ``trim(0)`` drops
+        Only the stored tokens are replayed, never the unused tail of the buffer. ``trim(0)`` drops
         the V dequantized working buffer the port retains after ``update_and_fetch``. One batched
         eval for all layers, as :meth:`TurboQuantKVMethod.convert_prefix` does.
         """
@@ -1303,8 +1387,13 @@ class TurboQuantVOnlyKVMethod:
         return 2 * n_layers * n_kv_heads * padded_window * v_width * dtype_bytes
 
     def measured_bytes(self, cache: list[object]) -> int:
-        """Trimmed stored bytes (see :func:`stored_state_bytes`)."""
-        return stored_state_bytes(cache)
+        """Stored bytes of each layer's two parts: the plain K cache and the packed V cache.
+
+        The port's ``state`` joins both, and the K part can include unused buffer space there.
+        """
+        return stored_state_bytes(
+            [part for layer in cache for part in (layer._k_cache, layer._v_tq)]  # type: ignore[attr-defined]
+        )
 
     def provenance(self) -> dict[str, str]:
         """Package / module versions, installed vs pinned commit, and the port's V seed.

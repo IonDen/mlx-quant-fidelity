@@ -1,10 +1,12 @@
 """Offline fake-forward tests for the KV-quant probe (no real model load)."""
 
 import dataclasses
+import decimal
 import json
 import math
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from mlx_lm.models.cache import KVCache
 from tests.factories import make_fid_report
@@ -16,7 +18,7 @@ from tests.probes.fake_kv_method import (
 )
 from tests.probes.fake_turboquant import install_fake_port
 
-from mlx_quant_fidelity.corpora.provenance import Corpus, CorpusProvenance
+from mlx_quant_fidelity.corpora.provenance import Corpus, CorpusProvenance, scored_provenance
 from mlx_quant_fidelity.costs import KVLayout
 from mlx_quant_fidelity.errors import (
     CacheNotQuantizableError,
@@ -42,6 +44,7 @@ from mlx_quant_fidelity.probes.kv_methods import (
     TurboQuantKVMethod,
     TurboQuantVOnlyKVMethod,
 )
+from mlx_quant_fidelity.report import render_json
 from mlx_quant_fidelity.runners import compare as cmp
 from mlx_quant_fidelity.runners._identity import kv_run_identity
 
@@ -1371,27 +1374,23 @@ def _pin_caps(monkeypatch, wired_gb=20, memory_gb=22):
 
 
 def test_large_window_emits_memory_warning(monkeypatch):
-    # window=4096 (== MAX_CHUNK_LENGTH, so reachable through the public chunk_length knob --
-    # unlike an out-of-ceiling window, which could never reach score_kv_config for real),
-    # vocab=128_256 (Llama-3-class) -> paired fp32 logits peak ~= 7*(4096-1)*128256*4 bytes
-    # ~= 13.7 GiB: over the 4 GiB warning threshold but UNDER the 14.0 GiB pre-flight gate
-    # (0.7 x the pinned 20 GiB wired cap), so this lands in the warn-only band.
+    # window=2048, vocab=128_256 (Llama-3-class) -> paired fp32 logits peak
+    # ~= 10*(2048-1)*128256*4 bytes = 10_501_601_280 ~= 9.8 GiB: over the 4 GiB warning
+    # threshold but UNDER the 14.0 GiB pre-flight gate (0.7 x the pinned 20 GiB wired cap), so
+    # this lands in the warn-only band.
     _patch_kv_caches_divergent(monkeypatch)
     _pin_caps(monkeypatch)
     model = _FakeDivergentModel(head_dim=64)
     model.args.vocab_size = 128_256
-    report = score_kv_config(model, _kv_corpus(1, chunk_len=4096), model_id="fake")
-    # Pins the 7x multiplier, calibrated against the 2026-08-09 measured long-window spike
-    # (docs/measurement-principles.md): a regression back to the old 4x multiplier would
-    # compute 7.8 GiB here, not 13.7 GiB.
-    expected_gib = 7 * (4096 - 1) * 128_256 * 4 / 1024**3
-    assert any(f"{expected_gib:.1f} GiB" in w for w in report.warnings)
+    report = score_kv_config(model, _kv_corpus(1, chunk_len=2048), model_id="fake")
+    # Pins the 10x multiplier: a regression back to the old 7x would compute 6.8 GiB here.
+    assert any("9.8 GiB" in w for w in report.warnings)
 
 
 def test_window_over_wired_gate_raises_before_any_forward(monkeypatch):
     """A window x vocab whose paired-logits estimate exceeds the installed cap REFUSES to run.
 
-    vocab=151_936 (Qwen2-class) at window 4096 estimates ~16.2 GiB, above the 14.0 GiB gate
+    vocab=128_256 (Llama-3-class) at window 4096 estimates ~19.6 GiB, above the 14.0 GiB gate
     (0.7 x the pinned 20 GiB wired cap). Before this gate the same configuration only produced
     a report *warning* -- after the allocation that the ceiling exists to prevent.
 
@@ -1401,13 +1400,13 @@ def test_window_over_wired_gate_raises_before_any_forward(monkeypatch):
     """
     _pin_caps(monkeypatch)
     model = _FakeDivergentModel(head_dim=64)
-    model.args.vocab_size = 151_936
+    model.args.vocab_size = 128_256
     with pytest.raises(CorpusError, match="cap") as excinfo:
         score_kv_config(model, _kv_corpus(1, chunk_len=4096), model_id="fake")
     msg = str(excinfo.value)
     assert "4096" in msg  # names the window
-    assert "151936" in msg  # names the vocab
-    assert "16.2 GiB" in msg  # names the estimate
+    assert "128256" in msg  # names the vocab
+    assert "19.6 GiB" in msg  # names the estimate: 10 * 4095 * 128_256 * 4 = 21_008_332_800
     assert "14.0 GiB" in msg  # names the gate derived from the installed cap
 
 
@@ -1438,14 +1437,14 @@ def test_underivable_vocab_reports_unchecked_budget(monkeypatch):
 def test_preflight_below_warn_band_returns_none(monkeypatch):
     """Reds if the zero-term path starts warning where 0.6.0 stayed silent."""
     _pin_caps(monkeypatch)
-    # est(512, 128k) = 7 * 511 * 128000 * 4 ~= 1.83 GiB < the 4 GiB warn band -> None
+    # est(512, 128k) = 10 * 511 * 128000 * 4 ~= 2.44 GiB < the 4 GiB warn band -> None
     assert kvmod._preflight_logits_budget(512, 128_000) is None
 
 
 def test_preflight_warn_band_text_unchanged(monkeypatch):
     """Reds if the zero-term path changes the legacy warning wording or threshold."""
     _pin_caps(monkeypatch)
-    # est(2048, 128k) = 7 * 2047 * 128000 * 4 ~= 6.8 GiB: above 4 GiB warn, under the 14 GiB gate
+    # est(2048, 128k) = 10 * 2047 * 128000 * 4 ~= 9.8 GiB: above 4 GiB warn, under the 14 GiB gate
     warning = kvmod._preflight_logits_budget(2048, 128_000)
     assert warning is not None and "GiB per chunk" in warning  # noqa: PT018
 
@@ -1453,13 +1452,13 @@ def test_preflight_warn_band_text_unchanged(monkeypatch):
 def test_control_bytes_tips_the_gate_with_drop_control_remedy(monkeypatch):
     """Reds unless control_bytes adds to the gate estimate and the remedy names --control.
 
-    window=4096/vocab=128_000 squeaks under the 14.0 GiB gate (0.7 x the pinned 20 GiB wired
-    cap) with both extra terms at 0 (asserted below via margin > 0); tipping it by exactly
+    window=2048/vocab=128_000 (~9.8 GiB) is under the 14.0 GiB gate (0.7 x the pinned 20 GiB
+    wired cap) with both extra terms at 0 (asserted below via margin > 0); tipping it by exactly
     margin + 1 bytes of control_bytes proves the term is additive to the byte, not merely
     "large enough to usually matter".
     """
     _pin_caps(monkeypatch)
-    window, vocab = 4096, 128_000
+    window, vocab = 2048, 128_000
     gate = int(kvmod.LOGITS_BUDGET_FRACTION * 20 * 1024**3)
     est = kvmod._paired_logits_bytes(window, vocab)
     margin = gate - est
@@ -1476,7 +1475,7 @@ def test_method_ws_bytes_tips_the_gate_without_drop_control_remedy(monkeypatch):
     must NOT suggest dropping --control when control was never the cause.
     """
     _pin_caps(monkeypatch)
-    window, vocab = 4096, 128_000
+    window, vocab = 2048, 128_000
     gate = int(kvmod.LOGITS_BUDGET_FRACTION * 20 * 1024**3)
     est = kvmod._paired_logits_bytes(window, vocab)
     margin = gate - est
@@ -1492,32 +1491,53 @@ def _pin_device(monkeypatch, max_ws_gib=24.96):
 
 
 def test_preflight_refuses_when_weights_plus_logits_exceed_working_set(monkeypatch):
-    """Bug: the gate ignores resident weights, so a 15 GiB model at window 4096 runs."""
+    """Bug: the gate ignores resident weights, so a 15 GiB model at window 2048 runs
+    (15 + 9.8 GiB against the 22.96 GiB limit)."""
     _pin_caps(monkeypatch)
     _pin_device(monkeypatch)
     with pytest.raises(kvmod.LogitsBudgetError) as excinfo:
-        kvmod._preflight_logits_budget(4096, 128256, resident_bytes=15 * 1024**3)
+        kvmod._preflight_logits_budget(2048, 128256, resident_bytes=15 * 1024**3)
     assert "GiB" in str(excinfo.value)
     assert "weights" in str(excinfo.value)
     # Same call without the resident term only warns: the new term is what refuses.
-    assert isinstance(kvmod._preflight_logits_budget(4096, 128256, resident_bytes=0), str)
+    assert isinstance(kvmod._preflight_logits_budget(2048, 128256, resident_bytes=0), str)
 
 
 @pytest.mark.parametrize(
     ("window", "vocab", "resident"),
-    [(4096, 128256, int(0.7e9)), (4096, 128256, int(1.8e9)), (512, 152064, int(4.3e9))],
+    [
+        (512, 128256, int(0.7e9)),
+        (512, 128256, int(1.8e9)),
+        (512, 152064, int(4.3e9)),
+        # The longest window Llama-3.2 vocabularies may use: 10 * 2930 * 128_256 * 4 bytes is
+        # 15_031_603_200, under the 14 GiB (15_032_385_536) budget; one more token is over it.
+        (2931, 128256, int(0.7e9)),
+        (2931, 128256, int(1.8e9)),
+    ],
 )
 def test_committed_sample_geometries_pass_gate(monkeypatch, window, vocab, resident):
-    """Bug: an over-tight gate refuses the committed Llama-1B/3B and Qwen2.5-7B-4bit samples."""
+    """Bug: an over-tight gate refuses the committed 512-token Llama-1B/3B and Qwen2.5-7B-4bit
+    samples, or a longer window that still fits the budget."""
     _pin_caps(monkeypatch)
     _pin_device(monkeypatch)
     kvmod._preflight_logits_budget(window, vocab, resident_bytes=resident)  # must not raise
 
 
+@pytest.mark.parametrize("window", [2932, 4096])
+def test_llama_1b_windows_above_the_budget_are_refused(monkeypatch, window):
+    """Bug: the per-window count drops back, so windows whose estimate is over the budget run.
+    4096 is the window of the committed Llama-3.2-1B long-window samples."""
+    _pin_caps(monkeypatch)
+    _pin_device(monkeypatch)
+    with pytest.raises(kvmod.LogitsBudgetError, match=r"14\.0 GiB pre-flight budget"):
+        kvmod._preflight_logits_budget(window, 128256, resident_bytes=int(0.7e9))
+
+
 @pytest.mark.parametrize(
     ("window", "vocab", "resident", "layers", "kv_heads", "head_dim"),
     [
-        (4096, 128256, int(0.7e9), 16, 8, 64),  # Llama-3.2-1B
+        (512, 128256, int(0.7e9), 16, 8, 64),  # Llama-3.2-1B
+        (2931, 128256, int(0.7e9), 16, 8, 64),  # the same at the longest window the gate allows
         (
             512,
             128256,
@@ -2372,30 +2392,33 @@ def test_unknown_weight_size_is_a_report_warning(monkeypatch):
 
 
 def test_kv_caches_count_against_the_working_set_not_the_wired_logits_budget(monkeypatch):
-    """Bug: adding the KV caches to the 70%-of-wired logits budget double-counts them (the 7x
-    multiplier was calibrated on measured total peaks, which already held the caches) and refuses
-    a plain Llama-3.2-3B run at window 4096 that 0.9.0 ran. The caches belong in the
-    weights + working-set rule only."""
+    """Bug: the KV caches are added to the 70%-of-wired budget, which refuses a plain Llama-3.2-3B
+    run at window 2880 that passes both rules. That budget counts the paired logits and the
+    method's and control's extra bytes. The working-set rule counts the same bytes plus the
+    weights and the KV caches, and is the only one that counts those two."""
     _pin_caps(monkeypatch)  # 20 GiB wired -> 14.0 GiB logits budget
     _pin_device(monkeypatch)  # 24.96 GiB working set
     args = type(
         "A", (), {"num_hidden_layers": 28, "num_key_value_heads": 8, "head_dim": 128}
     )()  # Llama-3.2-3B
     ws, ctl, caches = kvmod._gate_extra_bytes(
-        StockKVMethod(bits=4, group_size=64), None, window=4096, args=args, head_dim=128
+        StockKVMethod(bits=4, group_size=64), None, window=2880, args=args, head_dim=128
     )
     assert ws == 0  # stock has no fetch-path working set
     assert ctl == 0  # no control lane
     assert (
         caches
-        == 2 * 28 * 8 * 128 * 2 * 4096
+        == 2 * 28 * 8 * 128 * 2 * 3072  # 2880 padded to the next multiple of 256
         + StockKVMethod(bits=4, group_size=64).bytes_per_token(
             n_layers=28, n_kv_heads=8, head_dim=128
         )
-        * 4096
+        * 2880
     )
-    kvmod._preflight_logits_budget(  # must not raise: 13.7 GiB logits < 14.0 GiB budget
-        4096,
+    # 10 * 2879 * 128_256 * 4 = 14_769_960_960 bytes of logits leave 262_424_576 of the budget,
+    # less than the caches need, so counting them there would refuse this run.
+    assert caches > 262_424_576
+    kvmod._preflight_logits_budget(  # must not raise: 13.8 GiB logits < 14.0 GiB budget
+        2880,
         128256,
         method_ws_bytes=ws,
         control_bytes=ctl,
@@ -2535,7 +2558,7 @@ def _kimi_k25_args(nest):
 def test_kv_layout_reads_flat_and_nested_args():
     """Bug: the resolver misses text_config, so a wrapper model reads as having no MLA fields."""
     flat = kvmod._kv_layout(_ModelWithArgs(_Args(**_V2_ARGS)))
-    assert flat == KVLayout(k_dim=192, v_dim=128, modelled=True)
+    assert flat == KVLayout(k_dim=192, v_dim=128, modelled=True, n_heads=16)
     v3 = kvmod._kv_layout(_ModelWithArgs(_Args(**{**_V2_ARGS, "model_type": "deepseek_v3"})))
     assert v3.modelled is False
     assert kvmod._kv_layout(_ModelWithArgs(_kimi_k25_args(dict))).modelled is False
@@ -3011,3 +3034,258 @@ def test_report_working_set_counts_the_value_width_on_deepseek_v2(monkeypatch):
         method=_WidthWorkingSetMethod(),
     )
     assert report.working_set_bytes_per_token == 320
+
+
+class _FakeRealCacheModel(_FakeDivergentModel):
+    """_FakeDivergentModel that fills the real mlx-lm caches it is given: 2 layers, 2 KV heads,
+    head_dim 64, float16."""
+
+    def __init__(self):
+        super().__init__()
+        self.args.num_key_value_heads = 2
+        self.layers = [object(), object()]
+
+    def __call__(self, inp, cache=None):
+        kv = mx.zeros((1, 2, inp.shape[1], 64), dtype=mx.float16)
+        for layer in cache:
+            layer.update_and_fetch(kv, kv)
+        return super().__call__(inp, cache=cache)
+
+
+@pytest.mark.parametrize("chunk_length", [300, 512])
+def test_stock_report_on_real_caches_has_no_false_bytes_note(chunk_length):
+    """Bug: the measured bytes include the unused tail of the cache buffer (299 or 511 stored
+    tokens in a 512-token buffer), so a stock report says they differ from the analytic cost.
+
+    By hand: a 64-wide row at 4 bits is 32 B + 4 B of fp16 scale and bias = 36 B; K and V,
+    2 heads, 2 layers: 36 * 2 * 2 * 2 = 288 B/token.
+    """
+    report = score_kv_config(
+        _FakeRealCacheModel(),
+        _kv_corpus(1, chunk_length),
+        model_id="org/m",
+        method=StockKVMethod(bits=4, group_size=64),
+    )
+    assert [w for w in report.warnings if "differs from the analytic" in w] == []
+    assert report.measured_kv_bytes_per_token == 288
+
+
+# ---------------------------------------------------------------------------
+# a corpus whose declared length is shorter than its chunks
+# ---------------------------------------------------------------------------
+
+
+class _CountingModel(_FakeDivergentModel):
+    """Counts its forwards."""
+
+    forwards = 0
+
+    def __call__(self, inp, cache=None):
+        self.forwards += 1
+        return super().__call__(inp, cache=cache)
+
+
+def _declared(declared, *lengths):
+    """A corpus of chunks of those lengths whose provenance declares ``declared``."""
+    chunks = tuple(mx.arange(length) % 3 for length in lengths)
+    prov = CorpusProvenance(
+        "x", "test", "org/m", declared, declared, "none", "keep", "raw", sum(lengths)
+    )
+    return Corpus(chunks=chunks, provenance=prov)
+
+
+def test_kv_refuses_a_chunk_longer_than_declared(monkeypatch):
+    """Bug: the memory check counts the declared 4 tokens and the run scores chunks of 6."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    model = _CountingModel()
+    with pytest.raises(CorpusError) as refusal:
+        score_kv_config(model, _declared(4, 4, 6, 5), model_id="org/m")
+    assert str(refusal.value) == (
+        "the longest corpus chunk to score has 6 tokens, but corpus.provenance.chunk_length "
+        "declares 4. The memory check counts the declared length: declare 6, or pass shorter "
+        "chunks."
+    )
+    assert model.forwards == 0
+
+
+def test_kv_checks_the_declared_length_before_the_memory(monkeypatch):
+    """Bug: the refusal comes after the memory check, which advises on a window that is wrong.
+    At a vocabulary of 128,256 the declared 4096 tokens are over the budget as well."""
+    _pin_caps(monkeypatch)
+    model = _CountingModel()
+    model.args.vocab_size = 128_256
+    with pytest.raises(CorpusError) as refusal:
+        score_kv_config(model, _declared(4096, 4097), model_id="org/m")
+    assert refusal.type is CorpusError  # the memory check raises a subclass
+    assert model.forwards == 0
+
+
+@pytest.mark.parametrize("declared", [0, np.int64(4)])
+def test_kv_compares_every_declared_integer(monkeypatch, declared):
+    """Bug: a zero or a numpy length is taken for no declaration, and the run goes on."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    with pytest.raises(CorpusError, match="longest corpus chunk to score has 5 tokens"):
+        score_kv_config(_FakeDivergentModel(), _declared(declared, 5), model_id="org/m")
+
+
+@pytest.mark.parametrize(
+    ("declared", "found"),
+    [
+        (4.0, 5),
+        (float("nan"), 5),
+        (decimal.Decimal(4), 5),
+        (decimal.Decimal("NaN"), 5),
+        ("4", 5),
+        (np.float16(2048), 2049),  # 2049 rounds to 2048 at half precision and compares equal
+    ],
+)
+def test_kv_refuses_a_declared_length_that_is_no_integer(monkeypatch, declared, found):
+    """Bug: the length is compared in its own type, so a longer chunk passes or the comparison
+    itself fails."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    with pytest.raises(CorpusError, match="declare a whole number") as refusal:
+        score_kv_config(_FakeDivergentModel(), _declared(declared, found), model_id="org/m")
+    assert repr(declared) in str(refusal.value)
+
+
+def test_kv_budget_counts_a_numpy_length_without_overflow(monkeypatch):
+    """Bug: 10 * 4095 * 128,256 * 4 = 21,008,332,800 bytes wrap round to a negative int32, and
+    the window passes the 14 GiB budget."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    model = _CountingModel()
+    model.args.vocab_size = 128_256
+    with pytest.raises(kvmod.LogitsBudgetError, match=r"19\.6 GiB per chunk"):
+        score_kv_config(model, _declared(np.int32(4096), 4), model_id="org/m")
+    assert model.forwards == 0
+
+
+@pytest.mark.parametrize("declared", [4096, np.int64(4096)])
+def test_kv_counts_the_same_cache_bytes_for_a_numpy_length(monkeypatch, declared):
+    """Bug: a numpy length counts no KV cache. The logits, 10 * 4095 * 32,000 * 4 =
+    5,241,600,000 bytes, fit the 8 GiB limit alone. With the fp16 cache, 2 * 40 * 40 * 128 * 2 *
+    4096 = 3,355,443,200, and the 4-bit one, 2 * 40 * 40 * 72 * 4096 = 943,718,400, they are
+    8.9 GiB."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    _pin_device(monkeypatch, max_ws_gib=10)
+    model = _FakeDivergentModel(head_dim=128)
+    model.args.vocab_size = 32_000
+    model.args.num_hidden_layers = model.args.num_key_value_heads = 40
+    with pytest.raises(kvmod.LogitsBudgetError, match=r"per-chunk working set 8\.9 GiB"):
+        score_kv_config(model, _declared(declared, 4), model_id="org/m")
+
+
+@pytest.mark.parametrize(
+    ("found", "advice"),
+    [
+        (4095, "declare 4095, or pass shorter chunks."),
+        (4096, "declare 4096, or pass shorter chunks."),
+        (4097, "pass chunks of at most 4096 tokens and declare their length."),
+    ],
+)
+def test_kv_advises_no_length_above_the_ceiling(found, advice):
+    """Bug: the text says to declare 4097 tokens, which the next run refuses."""
+    model = _CountingModel()
+    with pytest.raises(CorpusError) as refusal:
+        score_kv_config(model, _declared(4, found), model_id="org/m")
+    assert str(refusal.value) == (
+        f"the longest corpus chunk to score has {found} tokens, but "
+        "corpus.provenance.chunk_length declares 4. The memory check counts the declared "
+        f"length: {advice}"
+    )
+    assert model.forwards == 0
+
+
+def test_measure_kv_refuses_a_chunk_longer_than_declared_before_any_fetch(monkeypatch):
+    """Bug: the model is downloaded and loaded before the corpus is refused."""
+    reached: list[str] = []
+
+    def _fetch(*_args, **_kwargs):
+        reached.append("fetch")
+        raise RuntimeError("past the corpus checks")
+
+    monkeypatch.setattr(kvmod, "preload_check", _fetch)
+    with pytest.raises(CorpusError, match=r"has 5 tokens, but .* declares 4\."):
+        measure_kv_fidelity("org/m", corpus=_declared(4, 4, 5), max_chunks=2)
+    assert reached == []
+    with pytest.raises(RuntimeError, match="past the corpus checks"):
+        measure_kv_fidelity("org/m", corpus=_declared(4, 4, 5), max_chunks=1)
+
+
+@pytest.mark.parametrize(
+    ("declared", "advice"),
+    [
+        (None, "declare the length of the longest chunk to score"),
+        (decimal.Decimal("NaN"), "declare a whole number"),
+    ],
+)
+def test_measure_kv_refuses_an_unusable_length_before_any_fetch(monkeypatch, declared, advice):
+    """Bug: the length is compared with the ceiling first, and the caller gets the TypeError or
+    InvalidOperation of that comparison."""
+
+    def _fetch(*_args, **_kwargs):
+        raise RuntimeError("past the corpus checks")
+
+    monkeypatch.setattr(kvmod, "preload_check", _fetch)
+    with pytest.raises(CorpusError, match=advice):
+        measure_kv_fidelity("org/m", corpus=_declared(declared, 5))
+
+
+@pytest.mark.parametrize(
+    ("corpus", "max_chunks", "scored"),
+    [
+        pytest.param(_declared(4, 4, 4), None, 2, id="exactly-the-declared-length"),
+        pytest.param(_declared(4, 4, 3), None, 2, id="shorter-last-chunk"),
+        pytest.param(_declared(4, 4, 5), 1, 1, id="longer-chunk-left-out"),
+    ],
+)
+def test_kv_accepts_chunks_up_to_the_declared_length(monkeypatch, corpus, max_chunks, scored):
+    """Bug: the comparison is off by one, asks for equal lengths, or reads chunks that
+    max_chunks leaves out."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    report = score_kv_config(_FakeDivergentModel(), corpus, model_id="org/m", max_chunks=max_chunks)
+    assert report.n_chunks == scored
+
+
+def test_kv_runs_a_corpus_without_a_declared_length(monkeypatch):
+    """Bug: a missing length is compared with the chunks and raises, where the run used to go on
+    with a warning that the memory was not checked."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    report = score_kv_config(_FakeDivergentModel(), _declared(None, 5), model_id="org/m")
+    assert any("UNCHECKED" in w for w in report.warnings)
+
+
+@pytest.mark.parametrize(
+    ("max_chunks", "n_tokens"),
+    [pytest.param(None, 8, id="unsliced"), pytest.param(1, 4, id="sliced")],
+)
+def test_kv_report_of_a_numpy_length_renders_as_json(monkeypatch, max_chunks, n_tokens):
+    """Bug: the report carries a declared np.int64 on, and json cannot write it."""
+    _patch_kv_caches_divergent(monkeypatch)
+    _pin_caps(monkeypatch)
+    corpus = _declared(np.int64(4), 4, 4)
+    report = score_kv_config(_FakeDivergentModel(), corpus, model_id="org/m", max_chunks=max_chunks)
+    written = json.loads(render_json(report))["corpus"]
+    assert (written["chunk_length"], written["stride"], written["n_tokens"]) == (4, 4, n_tokens)
+
+
+def test_scored_provenance_makes_a_numpy_token_count_a_plain_int():
+    """Bug: only the lengths are converted, and an unsliced corpus keeps its np.int64 count."""
+    plain = _declared(4, 4, 4)
+    counted = dataclasses.replace(plain.provenance, n_tokens=np.int64(8))
+    n_tokens = scored_provenance(dataclasses.replace(plain, provenance=counted), 2).n_tokens
+    assert (type(n_tokens), n_tokens) == (int, 8)
+
+
+@pytest.mark.parametrize("declared", [4, None, 4.0])
+def test_scored_provenance_returns_the_same_object_when_nothing_changes(declared):
+    """Bug: the provenance is copied for no reason, or a value that is no integer is converted
+    or raises."""
+    corpus = _declared(declared, 4, 4)
+    assert scored_provenance(corpus, 2) is corpus.provenance

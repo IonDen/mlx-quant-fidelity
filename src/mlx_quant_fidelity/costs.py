@@ -1,10 +1,12 @@
 """Pure cost-denominator functions for `compare` (the Pareto x-axis) and the KV-layout registry."""
 
+import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
 
 # mlx-lm 0.31.3 attentions that cache concat(k_nope, k_pe) at qk_nope + qk_rope and values at
-# v_head_dim, per head (deepseek_v2.py:224-232, youtu_llm.py:117-125).
+# v_head_dim, per head (deepseek_v2.py:224-232, youtu_llm.py:117-125). The heads are
+# num_attention_heads (deepseek_v2.py:134, youtu_llm.py:43); num_key_value_heads is never read.
 _EXPANDED_KV_MODEL_TYPES = frozenset({"deepseek_v2", "youtu_llm"})
 _MLA_FIELDS = ("qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim", "kv_lora_rank")
 
@@ -43,15 +45,20 @@ def kv_bytes_per_token(
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class KVLayout:
-    """The per-head K and V widths a model's cache stores, as far as its config can say.
+    """The heads and per-head K and V widths a model's cache stores, as far as its config can say.
 
     ``modelled=False``: the config carries MLA fields this module cannot read as cache widths.
-    ``k_dim``/``v_dim`` are None on such a layout and on a model with no MLA fields at all.
+    ``k_dim``/``v_dim`` are None on such a layout and on a model with no MLA fields at all; the
+    one exception is :func:`kv_gate_layout`, which can fill them on a layout that is not modelled.
+
+    ``n_heads`` is set only where the cache is split over another count than the usual
+    ``num_key_value_heads``; None means the caller reads that field as for any other model.
     """
 
     k_dim: int | None
     v_dim: int | None
     modelled: bool
+    n_heads: int | None = None
 
 
 def _positive_int(value: object) -> int | None:
@@ -62,7 +69,7 @@ def _positive_int(value: object) -> int | None:
 
 
 def kv_layout(model_type: object, field: Callable[[str], object]) -> KVLayout:
-    """Resolve the cached widths from ``model_type`` and a config or ``ModelArgs`` reader.
+    """Resolve the cached widths and heads from ``model_type`` and a config or ``ModelArgs`` reader.
 
     Keyed on ``model_type``, because the field names do not say what the cache stores: models
     with these same fields cache a shared latent, or take V from another source.
@@ -71,11 +78,36 @@ def kv_layout(model_type: object, field: Callable[[str], object]) -> KVLayout:
         k_nope = _positive_int(field("qk_nope_head_dim"))
         k_rope = _positive_int(field("qk_rope_head_dim"))
         v_dim = _positive_int(field("v_head_dim"))
+        n_heads = _positive_int(field("num_attention_heads"))
         if k_nope is None or k_rope is None or v_dim is None:
-            return KVLayout(k_dim=None, v_dim=None, modelled=False)
-        return KVLayout(k_dim=k_nope + k_rope, v_dim=v_dim, modelled=True)
+            return KVLayout(k_dim=None, v_dim=None, modelled=False, n_heads=n_heads)
+        return KVLayout(k_dim=k_nope + k_rope, v_dim=v_dim, modelled=True, n_heads=n_heads)
     has_mla_field = any(field(name) is not None for name in _MLA_FIELDS)
     return KVLayout(k_dim=None, v_dim=None, modelled=not has_mla_field)
+
+
+def kv_gate_layout(model_type: object, field: Callable[[str], object]) -> KVLayout:
+    """:func:`kv_layout` for the memory pre-flight, which also sizes MiniCPM3's cache.
+
+    mlx-lm 0.31.3's minicpm3 caches K at ``qk_nope_head_dim + qk_rope_head_dim`` and V at
+    ``hidden_size // num_attention_heads`` over ``num_attention_heads`` heads (minicpm3.py:48-53,
+    138-142). The figure only decides whether a run fits in memory: the layout stays
+    ``modelled=False``, so no cost is computed from it. If any of the four fields is unusable, the
+    answer is ``kv_layout``'s, and the caller keeps its own estimate.
+    """
+    layout = kv_layout(model_type, field)
+    if model_type != "minicpm3":
+        return layout
+    k_nope = _positive_int(field("qk_nope_head_dim"))
+    k_rope = _positive_int(field("qk_rope_head_dim"))
+    hidden = _positive_int(field("hidden_size"))
+    n_heads = _positive_int(field("num_attention_heads"))
+    if k_nope is None or k_rope is None or hidden is None or n_heads is None:
+        return layout
+    v_dim = hidden // n_heads
+    if v_dim == 0:
+        return layout
+    return dataclasses.replace(layout, k_dim=k_nope + k_rope, v_dim=v_dim, n_heads=n_heads)
 
 
 def v_dim_kwarg(v_dim: int | None, head_dim: int | None) -> dict[str, int]:

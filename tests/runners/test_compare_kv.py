@@ -977,11 +977,11 @@ def test_kv_envelope_non_dict_is_corrupt_partial():
 # ── regression: chunk_length as a first-class knob ─────────────────────────────
 
 
-def test_kv_partial_schema_version_is_7():
+def test_kv_partial_schema_version_is_8():
     # Literal pin (mirrors the weight-side == 1 pin in test_compare_weight.py): a future
     # unrelated edit that accidentally bumps or resets this constant goes red here, not just
     # against whatever the constant happens to be at the time.
-    assert cmp._KV_PARTIAL_SCHEMA_VERSION == 7
+    assert cmp._KV_PARTIAL_SCHEMA_VERSION == 8
 
 
 def test_kv_partial_identity_includes_chunk_length(monkeypatch, tmp_path):
@@ -993,9 +993,9 @@ def test_kv_partial_identity_includes_chunk_length(monkeypatch, tmp_path):
     cmp.compare_kv_fidelity("m", [(4, 64), (8, 64)], chunk_length=1024, artifacts_dir=tmp_path)
     env = json.loads((tmp_path / "4_64.json").read_text())
     assert env["run_identity"]["chunk_length"] == 1024
-    # Literal (not compared against the live constant -- see test_kv_partial_schema_version_is_7
+    # Literal (not compared against the live constant -- see test_kv_partial_schema_version_is_8
     # for that pin; this asserts the ACTUAL persisted value, not a hardcoded guess).
-    assert env["run_identity"]["schema_version"] == 7
+    assert env["run_identity"]["schema_version"] == 8
 
 
 def test_chunk_length_change_invalidates_partials(monkeypatch, tmp_path):
@@ -1203,12 +1203,12 @@ def test_compare_kv_accepts_mixed_tuple_and_method_list(monkeypatch, tmp_path):
     assert (tmp_path / "turboquant_4.json").exists()
 
 
-def test_compare_kv_partial_identity_carries_method_and_schema_7(monkeypatch, tmp_path):
+def test_compare_kv_partial_identity_carries_method_and_schema_8(monkeypatch, tmp_path):
     reports = {(4, 64): _fid((4, 64), 0.09), (8, 64): _fid((8, 64), 0.01)}
     _patch_kv_compare(monkeypatch, reports)
     cmp.compare_kv_fidelity("m", [(4, 64), (8, 64)], artifacts_dir=tmp_path)
     ident = json.loads((tmp_path / "4_64.json").read_text())["run_identity"]
-    assert ident["schema_version"] == 7
+    assert ident["schema_version"] == 8
     assert ident["method"] == "stock"
     assert ident["params"] == {"bits": 4, "group_size": 64}
     assert "bits" not in ident
@@ -1612,6 +1612,12 @@ def test_compare_kv_control_gate_skip_names_real_remedy(monkeypatch, tmp_path):
     reason = row.excluded_reason or ""
     assert "--control" not in reason
     assert "--chunk-length" in reason
+    # 0.7 GiB = 751,619,276 bytes over 10 * 128,000 * 4 a position: 146 positions. The control
+    # lane's few KB a token do not change that.
+    assert (
+        "The longest --chunk-length that fits is 147 (every stock row is ranked on its "
+        "quantizer-only control lane, which needs its own cache at this window); see docs/"
+    ) in reason
 
 
 def test_compare_kv_non_finite_metric_becomes_failed_row(monkeypatch, tmp_path):
@@ -1996,6 +2002,21 @@ def test_schema_6_partial_with_old_cost_recomputes(monkeypatch, tmp_path):
     assert (4, 64) in calls
     row = next(r for r in report.results if r.label == "4:64")
     assert row.point.cost_bytes == 77760
+
+
+def test_schema_7_partial_with_padded_bytes_recomputes(monkeypatch, tmp_path):
+    """Bug: the partial schema stays 7, so a stock partial whose measured bytes include unused
+    buffer space (289 against 288) resumes and the report shows 289."""
+    old = dataclasses.replace(_fid((4, 64), 0.09), measured_kv_bytes_per_token=289)
+    new = dataclasses.replace(_fid((4, 64), 0.09), measured_kv_bytes_per_token=288)
+    (tmp_path / "4_64.json").write_text(
+        _kv_partial_with_identity(old, 1000, bits=4, group_size=64, schema_version=7)
+    )
+    calls = _patch_kv_compare(monkeypatch, {(4, 64): new, (8, 64): _fid((8, 64), 0.01)})
+    report = cmp.compare_kv_fidelity("m", [(4, 64), (8, 64)], artifacts_dir=tmp_path)
+    assert calls == [(4, 64), (8, 64)]
+    row = next(r for r in report.results if r.label == "4:64")
+    assert row.report.measured_kv_bytes_per_token == 288
 
 
 def test_geometry_from_config_is_the_key_width_on_deepseek_v2():
