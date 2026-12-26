@@ -126,4 +126,4 @@ Look at more than one column: on this pair the six split two against four, and t
 The KV-cache side is covered in [Low-bit KV caches on MLX: what exists and what is missing](https://github.com/IonDen/mlx-quant-fidelity/blob/main/docs/papers/low-bit-kv-caches-on-mlx-what-exists-and-what-is-missing.md).
 
 ---
-*Denis Ineshin · 2026-10-24 · [ineshin.space](https://ineshin.space)*
+*Denis Ineshin · 2026-10-24 · updated 2026-10-29 · [ineshin.space](https://ineshin.space)*
